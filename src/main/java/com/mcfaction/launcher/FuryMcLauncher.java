@@ -138,7 +138,7 @@ public class FuryMcLauncher extends JFrame {
     // (1.4.4) - since SelfUpdater compares the two unconditionally on every startup, that mismatch made
     // it attempt the self-update jar-swap-and-relaunch dance on literally every single launch, not just
     // once after an actual update. Bump this alongside launcherVersion in version.json from now on.
-    private static final String LAUNCHER_VERSION = "1.4.18";
+    private static final String LAUNCHER_VERSION = "1.4.19";
 
     // What the Actualités / Boutique / Discord pages show, and where the three link pills lead: a small
     // file of our own next to version.json, so that publishing a news item is an edit on GitHub and not
