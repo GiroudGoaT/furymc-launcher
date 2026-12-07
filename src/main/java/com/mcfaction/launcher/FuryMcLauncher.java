@@ -1,15 +1,18 @@
 package com.mcfaction.launcher;
 
+import java.awt.AlphaComposite;
+import java.awt.BasicStroke;
 import java.awt.BorderLayout;
 import java.awt.CardLayout;
 import java.awt.Color;
-import java.awt.Component;
+import java.awt.Composite;
 import java.awt.Desktop;
 import java.awt.Dimension;
-import java.awt.FlowLayout;
 import java.awt.Font;
+import java.awt.FontMetrics;
 import java.awt.Graphics;
 import java.awt.Graphics2D;
+import java.awt.GraphicsConfiguration;
 import java.awt.GridBagConstraints;
 import java.awt.GridBagLayout;
 import java.awt.Image;
@@ -17,26 +20,59 @@ import java.awt.Insets;
 import java.awt.LinearGradientPaint;
 import java.awt.Point;
 import java.awt.RadialGradientPaint;
+import java.awt.Rectangle;
 import java.awt.RenderingHints;
 import java.awt.Shape;
+import java.awt.TexturePaint;
+import java.awt.Transparency;
 import java.awt.event.FocusAdapter;
 import java.awt.event.FocusEvent;
 import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
 import java.awt.event.MouseMotionAdapter;
+import java.awt.event.WindowAdapter;
 import java.awt.event.WindowEvent;
-import java.awt.BasicStroke;
+import java.awt.font.FontRenderContext;
+import java.awt.font.GlyphVector;
+import java.awt.geom.AffineTransform;
+import java.awt.geom.Area;
 import java.awt.geom.Ellipse2D;
+import java.awt.geom.Path2D;
+import java.awt.geom.PathIterator;
+import java.awt.geom.Point2D;
+import java.awt.geom.Rectangle2D;
 import java.awt.geom.RoundRectangle2D;
+import java.awt.image.BufferedImage;
+import java.awt.image.DataBufferInt;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.io.PrintWriter;
 import java.io.StringWriter;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.time.Duration;
 import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Random;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import javax.imageio.ImageIO;
 import javax.sound.sampled.AudioFormat;
@@ -44,8 +80,6 @@ import javax.sound.sampled.AudioInputStream;
 import javax.sound.sampled.AudioSystem;
 import javax.sound.sampled.LineUnavailableException;
 import javax.sound.sampled.SourceDataLine;
-import javax.swing.BorderFactory;
-import javax.swing.Box;
 import javax.swing.BoxLayout;
 import javax.swing.JButton;
 import javax.swing.JComponent;
@@ -54,12 +88,13 @@ import javax.swing.JFrame;
 import javax.swing.JLabel;
 import javax.swing.JOptionPane;
 import javax.swing.JPanel;
-import javax.swing.JTextArea;
 import javax.swing.JTextField;
 import javax.swing.SwingConstants;
 import javax.swing.SwingUtilities;
 import javax.swing.SwingWorker;
 import javax.swing.Timer;
+import javax.swing.event.DocumentEvent;
+import javax.swing.event.DocumentListener;
 
 /**
  * Entry point + the whole UI. Deliberately a single class - this launcher does one thing (check for
@@ -75,7 +110,15 @@ import javax.swing.Timer;
  * the download cost when actually starting a game.
  *
  * <p>
- * Undecorated (no native title bar - see {@link #applyRoundedShape()} and {@link #enableDragging}), so
+ * The main card ({@link MainCard}) is the approved "launcher-redesign" mockup artifact reproduced
+ * measurement for measurement: it does not use layout managers at all, it places and paints everything
+ * from the mockup's own CSS numbers (see {@link Mock}), scaled uniformly to the window. Its nav rail
+ * switches the column right of it between that home screen and three pages - Actualit&eacute;s,
+ * Boutique, Discord - drawn in the same style and fed by a small JSON file published next to
+ * version.json (see {@link #PAGES_URL} and {@link PagesContent}).
+ *
+ * <p>
+ * Undecorated (no native title bar - see {@link #applyRoundedShape} and {@link #enableDragging}), so
  * it draws its own minimize/close buttons and rounded window shape.
  */
 public class FuryMcLauncher extends JFrame {
@@ -97,8 +140,24 @@ public class FuryMcLauncher extends JFrame {
     // once after an actual update. Bump this alongside launcherVersion in version.json from now on.
     private static final String LAUNCHER_VERSION = "1.4.18";
 
+    // What the Actualités / Boutique / Discord pages show, and where the three link pills lead: a small
+    // file of our own next to version.json, so that publishing a news item is an edit on GitHub and not
+    // a launcher release. Its shape is described on PagesContent. Until the file exists (or whenever it
+    // can't be read) the pages simply say so - nothing else depends on it.
+    private static final String PAGES_URL = "https://raw.githubusercontent.com/GiroudGoaT/furymc-launcher/main/pages.json";
+
     private static final Dimension LOADING_SIZE = new Dimension(420, 580);
-    private static final Dimension MAIN_SIZE = new Dimension(1100, 620);
+
+    // The main screen is the approved mockup, whose window is 1240 x 724.625 CSS px (aspect-ratio
+    // 16 / 9.35). MainCard scales every measurement of the mockup by (window width / 1240), so only the
+    // width is chosen here and the height follows from the mockup's own ratio - the previous fixed 620px
+    // height was squashing it. MAIN_WIDTH = 1240 is the mockup at exactly 100%.
+    private static final int MAIN_WIDTH = 1100;
+    private static final Dimension MAIN_SIZE =
+        new Dimension(MAIN_WIDTH, (int) Math.round(MAIN_WIDTH * Mock.H / Mock.W));
+
+    // Arc size of the rounded window shape for the loading card and the Paramètres dialog (the main
+    // card uses the mockup's own border-radius, see transitionToMain).
     private static final int CORNER_RADIUS = 22;
 
     // However fast the (now much lighter - just a manifest fetch, no game-file download) launcher
@@ -111,28 +170,29 @@ public class FuryMcLauncher extends JFrame {
     private static final String CARD_MAIN = "main";
 
     private static final Color GOLD = new Color(0xF0, 0xC8, 0x78);
-    private static final Color GOLD_DIM = new Color(0xC9, 0xA1, 0x5F);
-    private static final Color PURPLE_DEEP = new Color(0x5E, 0x32, 0x86);
-    private static final Color PURPLE_DARK = new Color(0x3B, 0x1A, 0x5C);
-    private static final Color PANEL_DARK = new Color(0x28, 0x27, 0x2B, 245);
-    private static final Color SIDEBAR_TOP = new Color(0x1C, 0x1B, 0x21);
-    private static final Color SIDEBAR_BOTTOM = new Color(0x16, 0x15, 0x1A);
-    private static final Color INK_DIM = new Color(0xA9, 0xA3, 0xB8);
+    // 2026-12 player request: refonte DA "braise/ember" (voir l'artefact mockup approuvé) - remplace
+    // l'ancien accent violet (PURPLE_DEEP/PURPLE_DARK) qui jurait avec le fond infernal rouge/orange.
+    // Same names and values as the mockup's CSS custom properties (--ember, --ember-bright, --ember-deep,
+    // --text, --text-muted, --text-faint, --online).
+    private static final Color EMBER = new Color(0xFF, 0x5A, 0x2B);
+    private static final Color EMBER_BRIGHT = new Color(0xFF, 0x94, 0x52);
+    private static final Color EMBER_DEEP = new Color(0x7E, 0x18, 0x0F);
+    private static final Color INK = new Color(0xF4, 0xE8, 0xDC);
+    private static final Color INK_DIM = new Color(0xBB, 0x99, 0x8B);
+    private static final Color INK_FAINT = new Color(0x8A, 0x6C, 0x62);
+    private static final Color ONLINE_GREEN = new Color(0x49, 0xD1, 0x7C);
+    private static final Color OFFLINE_RED = new Color(0xD9, 0x4A, 0x4A);
+    private static final Color PANEL_DARK = new Color(0x1C, 0x10, 0x0E, 245);
 
-    // Sidebar column of the main card - fixed pixel widths since the window itself is non-resizable
-    // (see MAIN_SIZE), so there's no need for percentage-based/stretchy sizing here.
-    private static final int SIDEBAR_WIDTH = 400;
-    private static final int SIDEBAR_PAD_H = 28;
-    private static final int SIDEBAR_CONTENT_WIDTH = SIDEBAR_WIDTH - 2 * SIDEBAR_PAD_H;
+    private static final String TAGLINE_LEAD = "Les flammes ne pardonnent pas.";
+    private static final String TAGLINE_REST =
+        "Bâtis ta faction, conquiers les claims, survis aux raids — et grave ton nom dans les chaînes de l'Enfer.";
 
-    // Same reasoning for the art panel on the right (see buildArtPanel's EmptyBorder(22, 30, 26, 30)) -
-    // used to give TipCard's description JTextArea a known, correct wrap width up front instead of
-    // guessing a fixed HTML <div> width that didn't match the real available space (see TipCard).
-    private static final int ART_CONTENT_WIDTH = MAIN_SIZE.width - SIDEBAR_WIDTH - 60;
-    private static final int TIP_ICON_WIDTH = 46;
-    private static final int TIP_ICON_GAP = 14;
-    private static final int TIP_CARD_PAD_H = 32;
-    private static final int TIP_TEXT_WIDTH = ART_CONTENT_WIDTH - TIP_CARD_PAD_H - TIP_ICON_WIDTH - TIP_ICON_GAP;
+    // What the Jouer button says next to its progress fill while onPlay() runs. The mockup's "Mise à
+    // jour en cours" is kept for the one thing it describes - files actually being downloaded.
+    private static final String BUSY_CHECKING = "Vérification…";
+    private static final String BUSY_UPDATING = "Mise à jour en cours";
+    private static final String BUSY_LAUNCHING = "Lancement du jeu…";
 
     private final LauncherConfig config = new LauncherConfig();
     private final UpdateManager updateManager = new UpdateManager();
@@ -144,17 +204,28 @@ public class FuryMcLauncher extends JFrame {
     private JLabel loadingStatusLabel;
     private JButton retryButton;
 
-    private JButton playButton;
+    private MainCard mainCard;
+    private PlayButton playButton;
     private JTextField pseudoField;
-    private JLabel ramValueLabel;
-    private JLabel mainStatusLabel;
-    private GameProgressBar progressBar;
     private RootPanel content;
 
+    // What the status row above the Jouer button currently shows - computed by refreshStatusRow(),
+    // painted by MainCard (the row is plain painted text now, not JLabels).
+    private String statusPrimary = "";
+    private Color statusPrimaryColor = INK_DIM;
+    private boolean statusPrimaryStrong;
+    private String statusSecondary; // null = no "• N JOUEURS" part
+    private Boolean statusDot; // null=checking (ember pulse), true=online (green), false=offline (red)
+
+    private volatile Boolean serverOnline;
+    private volatile int playerCount;
+    private volatile boolean operationInProgress;
+    private volatile String operationText = "";
+    private volatile String contentVersion;
+    private volatile String serverAddress = "51.255.167.101:25565";
+    private ServerStatusPinger statusPinger;
+
     private MusicPlayer musicPlayer;
-    private SoundButton soundButton;
-    private VolumeBar volumeBar;
-    private float lastNonZeroVolume = 0.7F;
 
     public FuryMcLauncher() {
         super("FuryMc");
@@ -174,35 +245,16 @@ public class FuryMcLauncher extends JFrame {
         content.add(cardHost, BorderLayout.CENTER);
         cardLayout.show(cardHost, CARD_LOADING);
 
-        // Painted on the glass pane (renders above every other component, including the sidebar's own
-        // opaque background) rather than as part of RootPanel's paintComponent - the border used to be
-        // drawn there, UNDER the sidebar, which is itself opaque and fully covers that edge of the
-        // window, hiding the border along the whole left side (see player feedback screenshot).
+        // Painted on the glass pane (renders above every other component) rather than as part of
+        // RootPanel's paintComponent, so nothing opaque can cover it. Loading card only: the main card
+        // draws the mockup's own hairline border itself (see MainCard#paintChildren) and hides this one.
         BorderOverlay borderOverlay = new BorderOverlay();
         setGlassPane(borderOverlay);
         borderOverlay.setVisible(true);
 
         setSize(LOADING_SIZE);
         setLocationRelativeTo(null);
-        applyRoundedShape();
-    }
-
-    /** No native title bar (see setUndecorated above) - just a minimize and a close glyph, flat and
-     *  borderless so they blend into the background instead of reading as their own button. Only on the
-     *  main card - the loading card shows none at all. */
-    private JPanel buildWindowControls() {
-        JPanel panel = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 1));
-        panel.setOpaque(false);
-
-        JButton minimizeButton = new WindowControlButton(false);
-        minimizeButton.addActionListener(e -> setState(JFrame.ICONIFIED));
-
-        JButton closeButton = new WindowControlButton(true);
-        closeButton.addActionListener(e -> dispatchEvent(new WindowEvent(this, WindowEvent.WINDOW_CLOSING)));
-
-        panel.add(minimizeButton);
-        panel.add(closeButton);
-        return panel;
+        applyRoundedShape(CORNER_RADIUS);
     }
 
     /** Lets the player drag the window by any empty area of the background, since there's no title bar
@@ -214,6 +266,15 @@ public class FuryMcLauncher extends JFrame {
             @Override
             public void mousePressed(MouseEvent e) {
                 dragOrigin[0] = e.getPoint();
+                // Clicking the background is also how a player says "done" after typing a pseudo: take
+                // the keyboard away from the field (which saves it, see savePseudoField).
+                if (pseudoField != null && pseudoField.isFocusOwner()) {
+                    if (playButton.isEnabled()) {
+                        playButton.requestFocusInWindow();
+                    } else {
+                        mainCard.requestFocusInWindow();
+                    }
+                }
             }
         });
         dragHandle.addMouseMotionListener(new MouseMotionAdapter() {
@@ -227,9 +288,10 @@ public class FuryMcLauncher extends JFrame {
     }
 
     /** Clips the (undecorated) window to a rounded rectangle - must be reapplied after every setSize,
-     *  since the shape is defined in the window's own coordinate space. */
-    private void applyRoundedShape() {
-        Shape shape = new RoundRectangle2D.Double(0, 0, getWidth(), getHeight(), CORNER_RADIUS, CORNER_RADIUS);
+     *  since the shape is defined in the window's own coordinate space. {@code arc} is the full
+     *  width/height of the corner arc, i.e. twice the corner radius. */
+    private void applyRoundedShape(double arc) {
+        Shape shape = new RoundRectangle2D.Double(0, 0, getWidth(), getHeight(), arc, arc);
         setShape(shape);
     }
 
@@ -242,7 +304,7 @@ public class FuryMcLauncher extends JFrame {
 
         JLabel titleLabel = new JLabel("FuryMc");
         titleLabel.setFont(new Font("Segoe UI", Font.BOLD, 48));
-        titleLabel.setForeground(GOLD);
+        titleLabel.setForeground(EMBER_BRIGHT);
         gbc.gridy = 0;
         gbc.insets = new Insets(0, 0, 20, 0);
         panel.add(titleLabel, gbc);
@@ -263,122 +325,100 @@ public class FuryMcLauncher extends JFrame {
         return panel;
     }
 
-    /** Two-panel layout (compact sidebar / editorial art panel) matching the reference DA approved by
-     *  the player - see the mockup artifact this was built from. Replaces the previous single centered
-     *  panel with logo+slogan overlaying the whole background and controls floating over it. */
+    /** The main screen is one custom-painted, absolutely-positioned card (see {@link MainCard}) instead
+     *  of the nested BorderLayout/BoxLayout/GridBagLayout panels it used to be: those layout managers were
+     *  what made the Swing render drift from the approved mockup (Jouer stretched to the full width, link
+     *  pills stretched to squares, logo pushed off the right edge, status dot detached from its text). */
     private JPanel buildMainCard() {
-        JPanel panel = new JPanel(new BorderLayout());
-        panel.setOpaque(false);
-        panel.add(buildSidebar(), BorderLayout.WEST);
-        panel.add(buildArtPanel(), BorderLayout.CENTER);
-        return panel;
+        mainCard = new MainCard();
+        refreshStatusRow();
+        return mainCard;
     }
 
-    /** GridBagLayout instead of BoxLayout - every row gets gridx=0/weightx=1/fill=HORIZONTAL, which
-     *  guarantees each one is stretched to the EXACT same column width (the sidebar's real content
-     *  width) regardless of that row's own natural preferred size. BoxLayout's per-child
-     *  alignmentX/maximumSize combination used here previously left just enough ambiguity for the field
-     *  box, Jouer button and icon row to end up narrower than - and not sharing a center with - the
-     *  logo above them (see the player's screenshot feedback); GridBagLayout's column model doesn't
-     *  leave room for that kind of drift. */
-    private JPanel buildSidebar() {
-        SidebarPanel sidebar = new SidebarPanel();
-        sidebar.setPreferredSize(new Dimension(SIDEBAR_WIDTH, 10));
-        sidebar.setLayout(new GridBagLayout());
-        sidebar.setBorder(BorderFactory.createEmptyBorder(26, SIDEBAR_PAD_H, 22, SIDEBAR_PAD_H));
-
-        GridBagConstraints gbc = new GridBagConstraints();
-        gbc.gridx = 0;
-        gbc.weightx = 1.0;
-        gbc.fill = GridBagConstraints.HORIZONTAL;
-        int row = 0;
-
-        JLabel buildTag = new JLabel("FuryMc · 1.7.10", SwingConstants.CENTER);
-        buildTag.setFont(new Font("Segoe UI", Font.BOLD, 10));
-        buildTag.setForeground(INK_DIM);
-        gbc.gridy = row++;
-        gbc.insets = new Insets(0, 0, 28, 0);
-        sidebar.add(buildTag, gbc);
-
-        HoverLogo logoLabel = new HoverLogo(loadImage("/logo.png"), (int) (SIDEBAR_CONTENT_WIDTH * 0.8));
-        gbc.gridy = row++;
-        gbc.insets = new Insets(0, 0, 2, 0);
-        sidebar.add(logoLabel, gbc);
-
-        JLabel sloganLabel = new JLabel("Si tu veux la paix, prépare la guerre", SwingConstants.CENTER);
-        sloganLabel.setFont(new Font("Segoe UI", Font.ITALIC, 12));
-        sloganLabel.setForeground(INK_DIM);
-        gbc.gridy = row++;
-        gbc.insets = new Insets(0, 0, 30, 0);
-        sidebar.add(sloganLabel, gbc);
-
-        JLabel fieldLabel = new JLabel("PSEUDONYME");
-        fieldLabel.setFont(new Font("Segoe UI", Font.BOLD, 10));
-        fieldLabel.setForeground(GOLD_DIM);
-        gbc.gridy = row++;
-        gbc.insets = new Insets(0, 0, 8, 0);
-        sidebar.add(fieldLabel, gbc);
-
-        gbc.gridy = row++;
-        gbc.insets = new Insets(0, 0, 16, 0);
-        sidebar.add(buildPseudoField(), gbc);
-
-        playButton = new PlayButton("JOUER");
-        playButton.addActionListener(e -> onPlay());
-        gbc.gridy = row++;
-        gbc.insets = new Insets(0, 0, 14, 0);
-        sidebar.add(playButton, gbc);
-
-        gbc.gridy = row++;
-        gbc.insets = new Insets(0, 0, 0, 0);
-        sidebar.add(buildIconRow(), gbc);
-
-        // Eats all remaining vertical space, pushing the status block below it down to the bottom of
-        // the sidebar - the one row that needs to actually grow, so weighty is set only here.
-        gbc.gridy = row++;
-        gbc.weighty = 1.0;
-        gbc.fill = GridBagConstraints.BOTH;
-        sidebar.add(Box.createGlue(), gbc);
-        gbc.weighty = 0;
-        gbc.fill = GridBagConstraints.HORIZONTAL;
-
-        gbc.gridy = row++;
-        gbc.insets = new Insets(0, 0, 0, 0);
-        sidebar.add(buildStatusBlock(), gbc);
-
-        return sidebar;
+    private void openSettings() {
+        new SettingsDialog(this, config, musicPlayer, this::openInstallFolder).setVisible(true);
     }
 
-    private JPanel buildPseudoField() {
-        PseudoFieldPanel field = new PseudoFieldPanel();
-        field.setLayout(new BoxLayout(field, BoxLayout.X_AXIS));
-        field.setPreferredSize(new Dimension(SIDEBAR_CONTENT_WIDTH, 44));
-        field.setMaximumSize(field.getPreferredSize());
-        field.setBorder(BorderFactory.createEmptyBorder(0, 14, 0, 14));
+    /** "Launcher v1.4.18 · build v1.3.124" is painted straight from LAUNCHER_VERSION/contentVersion by
+     *  MainCard, so refreshing it is just asking the card to redraw. */
+    private void refreshVersionLabel() {
+        if (mainCard != null) {
+            mainCard.refresh();
+        }
+    }
 
-        AvatarIcon avatar = new AvatarIcon();
-        field.add(avatar);
-        field.add(Box.createHorizontalStrut(10));
+    /** Status row matches the reference DA exactly: a glowing dot + "SERVEUR EN LIGNE" (green, bold,
+     *  letter-spaced) + a faint separator + "N JOUEURS" - fed by a real Server List Ping against the actual
+     *  game server (see ServerStatusPinger/startServerStatusPinger), not a fabricated player count. While
+     *  onPlay()'s update/download flow is running (or on error), this same row temporarily shows that
+     *  operational status instead (see setOperationStatus/clearOperationStatus) - the reference DA has no
+     *  separate slot for "Vérification des mises à jour..." style messages, so this one does double duty
+     *  rather than adding a line that doesn't exist in the approved mockup.
+     *
+     *  <p>
+     *  Recomputes the row from the current (operationInProgress/operationText) or
+     *  (serverOnline/playerCount) state - called after any of those change. The ping callback runs
+     *  off-EDT (see startServerStatusPinger) and bounces here through invokeLater, so this itself must
+     *  only ever be invoked already on the EDT. */
+    private void refreshStatusRow() {
+        Boolean online = serverOnline;
+        if (operationInProgress) {
+            statusPrimary = operationText.toUpperCase();
+            statusPrimaryColor = INK_DIM;
+            statusPrimaryStrong = false;
+            statusSecondary = null;
+            statusDot = null;
+        } else if (online == null) {
+            statusPrimary = "CONNEXION AU SERVEUR...";
+            statusPrimaryColor = INK_DIM;
+            statusPrimaryStrong = false;
+            statusSecondary = null;
+            statusDot = null;
+        } else if (online) {
+            statusPrimary = "SERVEUR EN LIGNE";
+            statusPrimaryColor = ONLINE_GREEN;
+            statusPrimaryStrong = true;
+            statusSecondary = playerCount + (playerCount == 1 ? " JOUEUR" : " JOUEURS");
+            statusDot = Boolean.TRUE;
+        } else {
+            statusPrimary = "SERVEUR HORS LIGNE";
+            statusPrimaryColor = OFFLINE_RED;
+            statusPrimaryStrong = true;
+            statusSecondary = null;
+            statusDot = Boolean.FALSE;
+        }
+        if (mainCard != null) {
+            mainCard.refresh();
+        }
+    }
 
-        pseudoField = new JTextField(config.getUsername());
-        pseudoField.setOpaque(false);
-        pseudoField.setBorder(null);
-        pseudoField.setForeground(Color.WHITE);
-        pseudoField.setCaretColor(GOLD);
-        pseudoField.setFont(new Font("Segoe UI", Font.BOLD, 14));
-        pseudoField.addFocusListener(new FocusAdapter() {
-            @Override
-            public void focusLost(FocusEvent e) {
-                savePseudoField();
+    /** Sets the status row to a transient operational message (download/update progress, or an error) -
+     *  see refreshStatusRow's javadoc for why this reuses the server-status row's slot. Must be called on
+     *  the EDT (every existing call site already is - see onPlay()/openInstallFolder()). */
+    private void setOperationStatus(String text) {
+        operationInProgress = true;
+        operationText = text;
+        refreshStatusRow();
+    }
+
+    private void clearOperationStatus() {
+        operationInProgress = false;
+        refreshStatusRow();
+    }
+
+    /** Minecraft Server List Ping against the real game server (manifest's serverAddress once a manifest
+     *  has been fetched, else the known production address as a fallback) - real player count, never a
+     *  fabricated one. Runs on its own daemon thread, re-pinging every 30s; failures just mark the server
+     *  offline rather than crashing or retrying aggressively. */
+    private void startServerStatusPinger() {
+        statusPinger = new ServerStatusPinger(() -> serverAddress);
+        statusPinger.start((online, count) -> SwingUtilities.invokeLater(() -> {
+            serverOnline = online;
+            playerCount = Math.max(0, count);
+            if (!operationInProgress) {
+                refreshStatusRow();
             }
-        });
-        pseudoField.addActionListener(e -> {
-            savePseudoField();
-            playButton.requestFocusInWindow();
-        });
-        field.add(pseudoField);
-
-        return field;
+        }));
     }
 
     /** Validates and persists whatever's currently typed in the pseudo field - called both when focus
@@ -395,90 +435,9 @@ public class FuryMcLauncher extends JFrame {
         config.save();
     }
 
-    private JPanel buildIconRow() {
-        JPanel row = new JPanel();
-        row.setLayout(new BoxLayout(row, BoxLayout.X_AXIS));
-        row.setOpaque(false);
-        row.setPreferredSize(new Dimension(SIDEBAR_CONTENT_WIDTH, 52));
-        row.setMaximumSize(row.getPreferredSize());
-
-        SidebarIconButton folderButton = new SidebarIconButton(SidebarIconButton.Glyph.FOLDER);
-        folderButton.setToolTipText("Ouvrir le dossier d'installation");
-        folderButton.addActionListener(e -> openInstallFolder());
-        row.add(folderButton);
-
-        row.add(Box.createHorizontalStrut(8));
-        row.add(buildSoundControls());
-
-        row.add(Box.createHorizontalGlue());
-        row.add(buildRamReadout());
-
-        return row;
-    }
-
-    /** Mute toggle + volume slider - previously lived in their own bottom-left strip under the old
-     *  single-panel layout; folded into the icon row here since the new sidebar has no separate bottom
-     *  bar of its own. */
-    private JPanel buildSoundControls() {
-        JPanel holder = new JPanel();
-        holder.setLayout(new BoxLayout(holder, BoxLayout.X_AXIS));
-        holder.setOpaque(false);
-
-        float initialVolume = config.getMusicVolume();
-        if (initialVolume > 0F) {
-            lastNonZeroVolume = initialVolume;
-        }
-
-        soundButton = new SoundButton();
-        soundButton.setMuted(initialVolume <= 0.0001F);
-        soundButton.addActionListener(e -> toggleMusicMuted());
-
-        volumeBar = new VolumeBar(initialVolume);
-        volumeBar.onDrag = v -> applyMusicVolume(v, false);
-        volumeBar.onCommit = v -> applyMusicVolume(v, true);
-
-        holder.add(soundButton);
-        holder.add(volumeBar);
-        return holder;
-    }
-
-    private JPanel buildRamReadout() {
-        JPanel readout = new JPanel();
-        readout.setLayout(new BoxLayout(readout, BoxLayout.Y_AXIS));
-        readout.setOpaque(false);
-        readout.setCursor(java.awt.Cursor.getPredefinedCursor(java.awt.Cursor.HAND_CURSOR));
-
-        JLabel caption = new JLabel("RAM");
-        caption.setFont(new Font("Segoe UI", Font.BOLD, 9));
-        caption.setForeground(INK_DIM);
-        caption.setAlignmentX(Component.RIGHT_ALIGNMENT);
-
-        ramValueLabel = new JLabel();
-        ramValueLabel.setFont(new Font("Segoe UI", Font.BOLD, 14));
-        ramValueLabel.setForeground(GOLD);
-        ramValueLabel.setAlignmentX(Component.RIGHT_ALIGNMENT);
-        refreshRamReadout();
-
-        readout.add(caption);
-        readout.add(ramValueLabel);
-
-        readout.addMouseListener(new MouseAdapter() {
-            @Override
-            public void mouseClicked(MouseEvent e) {
-                new SettingsDialog(FuryMcLauncher.this, config).setVisible(true);
-                refreshRamReadout();
-            }
-        });
-
-        return readout;
-    }
-
-    private void refreshRamReadout() {
-        ramValueLabel.setText(String.format("%.1f GB", config.getRamMb() / 1024.0));
-    }
-
     /** Opens the install directory in the OS file browser - creates it first if this is a brand new
-     *  install that hasn't downloaded anything yet, so the folder actually exists to open. */
+     *  install that hasn't downloaded anything yet, so the folder actually exists to open. Called from
+     *  the "Ouvrir le dossier d'installation" button inside SettingsDialog now (see openSettings()). */
     private void openInstallFolder() {
         try {
             Path installDir = config.getInstallDir();
@@ -486,106 +445,14 @@ public class FuryMcLauncher extends JFrame {
             Desktop.getDesktop()
                 .open(installDir.toFile());
         } catch (Exception e) {
-            mainStatusLabel.setText("Impossible d'ouvrir le dossier : " + e.getMessage());
+            setOperationStatus("Erreur : " + e.getMessage());
         }
-    }
-
-    /** GridBagLayout here too (see buildSidebar's javadoc for why) - the previous BoxLayout version only
-     *  got mainStatusLabel's width/alignment fixed last round, not progressBar's, since progressBar is
-     *  invisible by default (see GameProgressBar) and so its misalignment wasn't visible until the
-     *  player actually clicked Jouer. Both rows are gridx=0/weightx=1/fill=HORIZONTAL now, so both are
-     *  guaranteed to span the exact same width as everything else in the sidebar. */
-    private JPanel buildStatusBlock() {
-        JPanel block = new JPanel(new GridBagLayout());
-        block.setOpaque(false);
-        block.setPreferredSize(new Dimension(SIDEBAR_CONTENT_WIDTH, 30));
-
-        GridBagConstraints gbc = new GridBagConstraints();
-        gbc.gridx = 0;
-        gbc.weightx = 1.0;
-        gbc.fill = GridBagConstraints.HORIZONTAL;
-
-        mainStatusLabel = new JLabel("Prêt à jouer", SwingConstants.CENTER);
-        mainStatusLabel.setForeground(INK_DIM);
-        mainStatusLabel.setFont(new Font("Segoe UI", Font.BOLD, 10));
-        gbc.gridy = 0;
-        gbc.insets = new Insets(0, 0, 8, 0);
-        block.add(mainStatusLabel, gbc);
-
-        progressBar = new GameProgressBar();
-        progressBar.setPreferredSize(new Dimension(SIDEBAR_CONTENT_WIDTH, 5));
-        gbc.gridy = 1;
-        gbc.insets = new Insets(0, 0, 0, 0);
-        block.add(progressBar, gbc);
-
-        return block;
-    }
-
-    private JPanel buildArtPanel() {
-        ArtPanel art = new ArtPanel();
-        art.setLayout(new BorderLayout());
-        art.setBorder(BorderFactory.createEmptyBorder(22, 30, 26, 30));
-
-        art.add(buildArtTopBar(), BorderLayout.NORTH);
-        art.add(buildTipsSection(), BorderLayout.CENTER);
-        return art;
-    }
-
-    private JPanel buildArtTopBar() {
-        JPanel bar = new JPanel(new BorderLayout());
-        bar.setOpaque(false);
-        bar.add(new ServerPill("FURYMC"), BorderLayout.WEST);
-        bar.add(buildWindowControls(), BorderLayout.EAST);
-        return bar;
-    }
-
-    private JPanel buildTipsSection() {
-        JPanel section = new JPanel();
-        section.setLayout(new BoxLayout(section, BoxLayout.Y_AXIS));
-        section.setOpaque(false);
-        section.setBorder(BorderFactory.createEmptyBorder(30, 0, 0, 0));
-
-        JPanel header = new JPanel(new BorderLayout());
-        header.setOpaque(false);
-        header.setMaximumSize(new Dimension(Integer.MAX_VALUE, 30));
-
-        JLabel title = new JLabel("ASTUCES");
-        title.setFont(new Font("Segoe UI", Font.BOLD, 12));
-        title.setForeground(INK_DIM);
-        header.add(title, BorderLayout.WEST);
-
-        // TODO: wire this to the real Discord invite once we have one - deliberately left without an
-        // action listener rather than guessing/hardcoding a placeholder URL that could be wrong.
-        header.add(new DiscordPill(), BorderLayout.EAST);
-
-        section.add(header);
-        section.add(Box.createVerticalStrut(16));
-
-        section.add(new TipCard(
-            TipCard.Glyph.BOX,
-            "Les caisses infernales",
-            "Récupère des clés sur les mobs et ouvre les caisses réparties sur la carte "
-                + "- chaque variante a ses propres récompenses, des plus communes aux plus rares."));
-        section.add(Box.createVerticalStrut(14));
-        section.add(new TipCard(
-            TipCard.Glyph.STAR,
-            "Gestion de faction",
-            "/f perms te permet de définir précisément qui peut construire, casser ou "
-                + "interagir dans le territoire de ta faction, rang par rang."));
-        section.add(Box.createVerticalStrut(14));
-        section.add(new TipCard(
-            TipCard.Glyph.CLOCK,
-            "Spawners améliorables",
-            "Chaque spawner peut être amélioré en jeu pour augmenter sa vitesse et la "
-                + "qualité de ses drops - ouvre /spawners pour voir la progression."));
-
-        return section;
     }
 
     /** Checks for game-file updates (base install + mod), downloads whatever's missing/outdated, then
      *  launches - all triggered by the Jouer click itself rather than eagerly at startup (see class
-     *  javadoc). The status label + progress bar under the button double as the display for both the
-     *  update check and any download, then finally the actual game launch. When the install is already
+     *  javadoc). The status row above the button + the button's own progress fill double as the display
+     *  for both the update check and any download, then finally the actual game launch. When the install is already
      *  current there's no real download to show progress for, so a brief simulated check runs instead
      *  (see {@link #simulateUpToDateCheck}) - otherwise the button would jump straight to "Lancement du
      *  jeu..." with no visible feedback at all, which reads as broken rather than fast. */
@@ -593,7 +460,7 @@ public class FuryMcLauncher extends JFrame {
         String username = pseudoField.getText()
             .trim();
         if (username.isEmpty() || username.length() > 16) {
-            mainStatusLabel.setText("Pseudo invalide (1-16 caractères)");
+            setOperationStatus("Pseudo invalide (1-16 caractères)");
             pseudoField.requestFocusInWindow();
             return;
         }
@@ -601,9 +468,10 @@ public class FuryMcLauncher extends JFrame {
         config.save();
 
         playButton.setEnabled(false);
-        progressBar.setProgress(0);
-        progressBar.setVisible(true);
-        mainStatusLabel.setText("Vérification des mises à jour...");
+        playButton.setBusyLabel(BUSY_CHECKING);
+        playButton.setDownloading(true);
+        playButton.setProgress(0);
+        setOperationStatus("Vérification des mises à jour...");
 
         new SwingWorker<Void, ProgressUpdate>() {
 
@@ -611,11 +479,16 @@ public class FuryMcLauncher extends JFrame {
             protected Void doInBackground() throws Exception {
                 Path installDir = config.getInstallDir();
                 VersionManifest manifest = updateManager.fetchManifest(MANIFEST_URL);
+                rememberManifest(manifest);
                 boolean updated = false;
 
                 if (updateManager.needsBaseUpdate(installDir, manifest)) {
                     updated = true;
-                    publish(new ProgressUpdate(0, "Téléchargement des fichiers du jeu (première installation)..."));
+                    publish(
+                        new ProgressUpdate(
+                            0,
+                            "Téléchargement des fichiers du jeu (première installation)...",
+                            BUSY_UPDATING));
                     updateManager.downloadAndInstallBase(
                         installDir,
                         manifest,
@@ -623,7 +496,7 @@ public class FuryMcLauncher extends JFrame {
                 }
                 if (updateManager.needsModUpdate(installDir, manifest)) {
                     updated = true;
-                    publish(new ProgressUpdate(0, "Téléchargement de la mise à jour..."));
+                    publish(new ProgressUpdate(0, "Téléchargement de la mise à jour...", BUSY_UPDATING));
                     updateManager.downloadAndInstallMod(
                         installDir,
                         manifest,
@@ -633,7 +506,7 @@ public class FuryMcLauncher extends JFrame {
                     simulateUpToDateCheck(this::publish);
                 }
 
-                publish(new ProgressUpdate(100, "Lancement du jeu..."));
+                publish(new ProgressUpdate(100, "Lancement du jeu...", BUSY_LAUNCHING));
                 // GameLauncher#launch calls cleanStaleLayout itself right before building the process -
                 // no need to also call it here.
                 gameLauncher.launch(installDir, username, config.getOrCreateUuid(), config.getRamMb());
@@ -643,9 +516,14 @@ public class FuryMcLauncher extends JFrame {
             @Override
             protected void process(List<ProgressUpdate> chunks) {
                 ProgressUpdate last = chunks.get(chunks.size() - 1);
-                mainStatusLabel.setText(last.status);
+                setOperationStatus(last.status);
                 if (last.percent >= 0) {
-                    progressBar.setProgress(last.percent);
+                    playButton.setProgress(last.percent);
+                }
+                for (ProgressUpdate chunk : chunks) {
+                    if (chunk.buttonLabel != null) {
+                        playButton.setBusyLabel(chunk.buttonLabel);
+                    }
                 }
             }
 
@@ -669,8 +547,8 @@ public class FuryMcLauncher extends JFrame {
                     System.exit(0);
                 } catch (Exception e) {
                     Throwable cause = e.getCause() != null ? e.getCause() : e;
-                    mainStatusLabel.setText("Erreur : " + cause.getMessage());
-                    progressBar.setVisible(false);
+                    setOperationStatus("Erreur : " + cause.getMessage());
+                    playButton.setDownloading(false);
                     playButton.setEnabled(true);
                 }
             }
@@ -693,15 +571,22 @@ public class FuryMcLauncher extends JFrame {
 
     /** One (percent, status) tick published from onPlay's SwingWorker - percent is -1 for steps whose
      *  size isn't known ahead of time (see {@link ProgressListener}), in which case the bar just holds
-     *  its last value while the status text still updates. */
+     *  its last value while the status text still updates. buttonLabel, when not null, also changes what
+     *  the Jouer button itself says from this tick on (see the BUSY_* constants). */
     private static final class ProgressUpdate {
 
         final int percent;
         final String status;
+        final String buttonLabel;
 
         ProgressUpdate(int percent, String status) {
+            this(percent, status, null);
+        }
+
+        ProgressUpdate(int percent, String status, String buttonLabel) {
             this.percent = percent;
             this.status = status;
+            this.buttonLabel = buttonLabel;
         }
     }
 
@@ -719,6 +604,7 @@ public class FuryMcLauncher extends JFrame {
             @Override
             protected Boolean doInBackground() throws Exception {
                 VersionManifest manifest = updateManager.fetchManifest(MANIFEST_URL);
+                rememberManifest(manifest);
                 if (new SelfUpdater().checkAndApply(LAUNCHER_VERSION, manifest)) {
                     // A relaunch is already in flight via SelfUpdater's helper script.
                     return null;
@@ -749,11 +635,34 @@ public class FuryMcLauncher extends JFrame {
 
     private void transitionToMain() {
         cardLayout.show(cardHost, CARD_MAIN);
-        content.setBackgroundImage(loadImage("/background.png"));
+        // MainCard paints its own (darkened, vignetted) backdrop and its own hairline window border, so
+        // neither RootPanel's stretched image nor the loading card's gold border must show through here.
+        content.setBackgroundImage(null);
+        getGlassPane().setVisible(false);
         setSize(MAIN_SIZE);
         setLocationRelativeTo(null);
-        applyRoundedShape();
+        applyRoundedShape(2 * Mock.RADIUS * MAIN_SIZE.width / Mock.W);
+        mainCard.start();
         startBackgroundMusic();
+        startServerStatusPinger();
+        refreshPages(false);
+    }
+
+    /** Captures the two bits of real info this manifest carries that the UI cares about beyond updating
+     *  (see rememberManifest's callers: startUpdateSequence's startup check, and onPlay's own fetch) -
+     *  the real server address to ping (see ServerStatusPinger) and the real deployed content version
+     *  (see refreshVersionLabel) - instead of a fabricated/hardcoded "build vX.Y.Z". Runs on whichever
+     *  background thread fetched the manifest, so the version-label refresh is bounced to the EDT. */
+    private void rememberManifest(VersionManifest manifest) {
+        String address = manifest.getServerAddress();
+        if (address != null && !address.isBlank()) {
+            serverAddress = address;
+        }
+        String version = manifest.getVersion();
+        if (version != null && !version.isBlank() && !version.equals(contentVersion)) {
+            contentVersion = version;
+            SwingUtilities.invokeLater(this::refreshVersionLabel);
+        }
     }
 
     // How much getOpacity() moves per fade tick - 10 ticks at FADE_TICK_MS each to cross the full
@@ -766,6 +675,9 @@ public class FuryMcLauncher extends JFrame {
      *  window out, swaps to the main card while invisible, and fades back in. */
     private void beginTransitionToMain() {
         loadingStatusLabel.setText("Lancement du launcher...");
+        // Use this pause to get the main card's artwork loaded and its layers pre-rendered - queued, so
+        // the line above gets painted first (see MainCard#prepare).
+        SwingUtilities.invokeLater(mainCard::prepare);
         Timer holdTimer = new Timer(500, e -> fadeOutThenSwitch());
         holdTimer.setRepeats(false);
         holdTimer.start();
@@ -828,32 +740,6 @@ public class FuryMcLauncher extends JFrame {
         }
     }
 
-    private void applyMusicVolume(float volume, boolean persist) {
-        volume = Math.max(0F, Math.min(1F, volume));
-        if (volume > 0F) {
-            lastNonZeroVolume = volume;
-        }
-        if (musicPlayer != null) {
-            musicPlayer.setVolume(volume);
-        }
-        if (soundButton != null) {
-            soundButton.setMuted(volume <= 0.0001F);
-        }
-        if (volumeBar != null) {
-            volumeBar.setValue(volume);
-        }
-        if (persist) {
-            config.setMusicVolume(volume);
-            config.save();
-        }
-    }
-
-    private void toggleMusicMuted() {
-        float current = config.getMusicVolume();
-        float next = current > 0.0001F ? 0F : (lastNonZeroVolume > 0F ? lastNonZeroVolume : 0.7F);
-        applyMusicVolume(next, true);
-    }
-
     private static Image loadImage(String resourcePath) {
         try (InputStream in = FuryMcLauncher.class.getResourceAsStream(resourcePath)) {
             if (in == null) {
@@ -865,8 +751,9 @@ public class FuryMcLauncher extends JFrame {
         }
     }
 
-    /** Paints the FuryMc background image scaled to fill the window, plus a gradient border tracing the
-     *  rounded window shape (undecorated windows lose the OS drop shadow, this stands in for it). */
+    /** Paints the loading card's background image scaled to fill the window. The main card covers the
+     *  whole window with its own backdrop (see {@link MainCard}), so {@code background} is cleared to
+     *  null once it takes over - nothing is drawn (or needlessly rescaled on every repaint) underneath. */
     private static class RootPanel extends JPanel {
 
         private Image background;
@@ -883,6 +770,9 @@ public class FuryMcLauncher extends JFrame {
         @Override
         protected void paintComponent(Graphics g) {
             super.paintComponent(g);
+            if (background == null) {
+                return;
+            }
             Graphics2D g2 = (Graphics2D) g.create();
             g2.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
             g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
@@ -917,16 +807,3111 @@ public class FuryMcLauncher extends JFrame {
 
             g2.setStroke(new BasicStroke(3F));
             g2.setPaint(
-                new java.awt.GradientPaint(0, 0, GOLD, getWidth(), getHeight(), PURPLE_DEEP));
+                new java.awt.GradientPaint(0, 0, GOLD, getWidth(), getHeight(), EMBER_DEEP));
             g2.draw(
                 new RoundRectangle2D.Double(1.5, 1.5, getWidth() - 3, getHeight() - 3, CORNER_RADIUS, CORNER_RADIUS));
             g2.dispose();
         }
     }
 
-    /** Flat glyph, no button chrome at all (no fill, no border, no hover shape) so it reads as part of
-     *  the background artwork rather than a UI control - only the glyph color shifts on hover. */
-    private static class WindowControlButton extends JButton {
+    // =============================================================================================
+    //  Main screen - the approved mockup artifact, reproduced measurement for measurement
+    // =============================================================================================
+
+    /** Measurements of the approved "launcher-redesign" mockup artifact, in its own CSS pixels, relative
+     *  to the top-left corner of its {@code .window} (1240 x 724.625, border included). They were read
+     *  from the browser's own layout of that artifact, and the CSS rule each one comes from is noted next
+     *  to it. {@link MainCard} multiplies all of them by one factor (window width / {@link #W}), which is
+     *  what keeps every proportion of the Swing screen identical to the mockup's. */
+    private static final class Mock {
+
+        static final double W = 1240;
+        static final double H = 724.625; // .window { aspect-ratio: 16 / 9.35 }
+        static final double RADIUS = 16; // .window { border-radius: 16px }
+
+        // Everything inside the window is positioned in the box left by its 1px border.
+        static final double IN_X = 1;
+        static final double IN_Y = 1;
+        static final double IN_W = 1238;
+        static final double IN_H = 722.625;
+
+        // .topbar { height: 9.5%; padding: 0 20px }
+        static final double BRAND_X = 21;
+        static final double BRAND_Y = 22.313;
+        static final double BRAND_MARK = 26; // .brand-mark { width: 26px; height: 26px }
+        static final double BRAND_GAP = 9; // .brand { gap: 9px }
+        static final double BRAND_BASELINE_1 = 31.313; // .brand-words { font-size: 12.5px; line-height: 1.12 }
+        static final double BRAND_BASELINE_2 = 45.313;
+        static final double PILL_Y = 15.313; // .profile-pill, 40px tall, centered in the top bar
+        static final double PILL_H = 40;
+        static final double NAME_X = 42; // .profile-name: after border + padding 6 + avatar 26 + gap 9
+        static final double NAME_BASELINE = 24;
+        static final double NAME_MAX = 190; // not in the mockup: a pill can't grow forever
+        static final double ICON_Y = 27.313; // .winctl .icon-btn { width: 16px; height: 16px }
+        static final double ICON = 16;
+        static final double WINCTL_W = 76; // .winctl { gap: 14px }: 3 icons + 2 gaps
+        static final double BELL_X = 1143;
+        static final double MINIMIZE_X = 1173;
+        static final double CLOSE_X = 1203;
+
+        // .sidebar { top: 9.5%; width: 6.2%; padding: 18px 0 } .nav-group { gap: 14px }
+        static final double SIDEBAR_X = 1;
+        static final double SIDEBAR_Y = 69.641;
+        static final double SIDEBAR_W = 76.75;
+        static final double SIDEBAR_H = 653.984;
+        static final double NAV_X = 19.875;
+        static final double NAV = 38; // .nav-item { width: 38px; height: 38px; border-radius: 11px }
+        static final double NAV_ICON = 19; // .nav-item svg { width: 19px; height: 19px }
+        static final double[] NAV_Y = {87.641, 139.641, 191.641, 243.641, 663.625}; // last one: .nav-gear
+
+        // .content { top: 9.5%; width: 47%; padding: 0 4.2% 4% 2% } - one column, centered both ways
+        static final double CONTENT_CX = 934.453;
+        static final double CONTENT_CY = 371.873;
+        static final double LOGO_W = 420; // .logo-wrap { max-width: 420px }
+        static final double LOGO_GAP = 8; // .logo-wrap { margin-bottom: 2px } + .links { margin-top: 6px }
+        static final double LINK_H = 38; // .link-btn { padding: 9px 18px; border: 1px; border-radius: 9px }
+        static final double LINK_PAD = 19;
+        static final double LINK_GAP = 10; // .links { gap: 10px }
+        static final double LINK_RADIUS = 9;
+        static final double LINK_BASELINE = 23;
+        static final double LINKS_GAP_BELOW = 16; // .links { margin-bottom: 16px }
+        static final double TAGLINE_W = 340; // .tagline { max-width: 340px; font-size: 14.5px; line-height: 1.55 }
+        static final double TAGLINE_LINE = 22.475;
+        static final double TAGLINE_BASELINE = 15;
+
+        // .bottom-bar { left: 6.2%; right: 47%; padding: 0 26px 22px 26px; gap: 10px }
+        static final double BAR_X = 103.75;
+        static final double BAR_RIGHT = 631.141;
+        static final double STATUS_DOT_Y = 604.125; // .status-dot { width: 8px; height: 8px }
+        static final double STATUS_DOT = 8;
+        static final double STATUS_GAP = 8; // .status-row { gap: 8px }
+        static final double STATUS_BASELINE = 611.625;
+        static final double STATUS_SEP_BASELINE = 611.125;
+        static final double PLAY_Y = 625.625; // .play-btn { width: min(100%, 300px); height: 52px }
+        static final double PLAY_W = 300;
+        static final double PLAY_H = 52;
+        static final double PLAY_RADIUS = 10;
+        static final double VERSION_BASELINE = 697.625;
+
+        private Mock() {}
+    }
+
+    /** The mockup's two typefaces, bundled as resources (src/main/resources/fonts/). Loaded on first use
+     *  rather than in FuryMcLauncher's own static initializer, so nothing font-related runs before
+     *  main() has had the chance to set up AWT. If a file is missing or can't be read the screen still
+     *  comes up, just with Segoe UI in its place. */
+    private static final class Fonts {
+
+        static final Font CINZEL_800 = load("/fonts/Cinzel-ExtraBold.ttf", Font.BOLD);
+        static final Font RAJDHANI_500 = load("/fonts/Rajdhani-Medium.ttf", Font.PLAIN);
+        static final Font RAJDHANI_600 = load("/fonts/Rajdhani-SemiBold.ttf", Font.BOLD);
+        static final Font RAJDHANI_700 = load("/fonts/Rajdhani-Bold.ttf", Font.BOLD);
+
+        private Fonts() {}
+
+        private static Font load(String resourcePath, int fallbackStyle) {
+            try (InputStream in = FuryMcLauncher.class.getResourceAsStream(resourcePath)) {
+                if (in != null) {
+                    return Font.createFont(Font.TRUETYPE_FONT, in);
+                }
+            } catch (Throwable t) {
+                // Same reasoning as MusicPlayer.run(): a typeface is a cosmetic loss, never a reason to
+                // fail the launcher - fall through to the system font.
+            }
+            return new Font("Segoe UI", fallbackStyle, 1);
+        }
+    }
+
+    /** A piece of text turned into vector outlines, with its baseline on y = 0 and starting at x = 0.
+     *  Filling outlines (rather than drawString) is what lets the text sit on the exact sub-pixel
+     *  positions the browser gives it in the mockup, at any window scale - Java2D otherwise snaps every
+     *  glyph to a whole pixel, which visibly breaks the wide letter-spacing of the status row. */
+    private static final class Label {
+
+        final Shape outline;
+        final double width; // advance, CSS-style: letter-spacing counted after every glyph, last included
+        final double inkPerEdge; // area of the glyphs / length of their contours (see draw)
+
+        Label(Shape outline, double width) {
+            this.outline = outline;
+            this.width = width;
+            double area = 0;
+            double length = 0;
+            double startX = 0;
+            double startY = 0;
+            double x = 0;
+            double y = 0;
+            double[] point = new double[6];
+            for (PathIterator contour = outline.getPathIterator(null, 0.02); !contour.isDone(); contour.next()) {
+                int segment = contour.currentSegment(point);
+                double toX = segment == PathIterator.SEG_CLOSE ? startX : point[0];
+                double toY = segment == PathIterator.SEG_CLOSE ? startY : point[1];
+                if (segment == PathIterator.SEG_MOVETO) {
+                    startX = toX;
+                    startY = toY;
+                } else {
+                    area += x * toY - toX * y;
+                    length += Math.hypot(toX - x, toY - y);
+                }
+                x = toX;
+                y = toY;
+            }
+            this.inkPerEdge = length == 0 ? 0 : Math.abs(area) / 2 / length;
+        }
+    }
+
+    private static final FontRenderContext LABEL_CONTEXT = new FontRenderContext(null, true, true);
+    private static final Map<String, Label> LABELS = new HashMap<>();
+
+    // See draw(): how much ink bright text is short of compared to the browser, and how wide (device
+    // px) the halo that makes it up is.
+    private static final double TEXT_BOOST = 0.10;
+    private static final double TEXT_BOOST_WIDTH = 0.5;
+
+    private static Label label(String text, Font font, double letterSpacing) {
+        return label(text, font, letterSpacing, null);
+    }
+
+    /** {@code letterSpacing} is in px, like the computed CSS value. {@code kerning}, when given, is the
+     *  pair kerning after each glyph in em - only the two Cinzel brand words need it, and spelling their
+     *  three pairs out avoids pulling in the whole text-layout engine for them. Only ever called on the
+     *  EDT (painting and layout), hence the plain HashMap. */
+    private static Label label(String text, Font font, double letterSpacing, double[] kerning) {
+        String key = font.getFontName() + '/' + font.getSize2D() + '/' + letterSpacing + '/' + text;
+        Label label = LABELS.get(key);
+        if (label == null) {
+            GlyphVector glyphs = font.createGlyphVector(LABEL_CONTEXT, text);
+            int count = glyphs.getNumGlyphs();
+            double shift = 0;
+            for (int i = 1; i <= count; i++) {
+                shift += letterSpacing;
+                if (kerning != null && i <= kerning.length) {
+                    shift += kerning[i - 1] * font.getSize2D();
+                }
+                Point2D position = glyphs.getGlyphPosition(i);
+                glyphs.setGlyphPosition(i, new Point2D.Double(position.getX() + shift, position.getY()));
+            }
+            label = new Label(glyphs.getOutline(), glyphs.getGlyphPosition(count).getX());
+            if (LABELS.size() > 300) {
+                // Progress messages ("... 12%", "... 13%") would otherwise pile up here forever.
+                LABELS.clear();
+            }
+            LABELS.put(key, label);
+        }
+        return label;
+    }
+
+    /** Paints a label at x, with its baseline snapped to the device-pixel grid (see {@link #snap}) -
+     *  horizontally the text keeps its exact sub-pixel position, like in a browser. */
+    private static void draw(Graphics2D g2, Label label, double x, double baseline, Color color) {
+        AffineTransform saved = g2.getTransform();
+        double k = saved.getScaleY();
+        g2.translate(x, snap(baseline, k));
+        g2.setColor(color);
+        g2.fill(label.outline);
+        if (0.299 * color.getRed() + 0.587 * color.getGreen() + 0.114 * color.getBlue() > 200) {
+            // Browsers render light text on a dark background a touch heavier than its bare outline
+            // (their antialiasing is contrast-corrected, Java2D's is not): measured against the mockup,
+            // near-white labels came out 5 to 9% short of ink, colored and dim ones spot on. A faint
+            // sub-pixel halo around the bright ones makes up the difference - its opacity worked out so
+            // that it adds the same share of ink whatever the typeface's stroke thickness.
+            double halo = TEXT_BOOST_WIDTH / k;
+            double opacity = Math.min(0.5, TEXT_BOOST * label.inkPerEdge / (halo / 2));
+            g2.setColor(alpha(color, color.getAlpha() / 255.0 * opacity));
+            g2.setStroke(new BasicStroke((float) halo));
+            g2.draw(label.outline);
+        }
+        g2.setTransform(saved);
+    }
+
+    /** One same-style stretch of text on a line of the tagline. */
+    private static final class Run {
+
+        final Label label;
+        final Color color;
+
+        Run(Label label, Color color) {
+            this.label = label;
+            this.color = color;
+        }
+    }
+
+    private static void hints(Graphics2D g2) {
+        g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+        g2.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY);
+        g2.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+        // Without this Java2D nudges every outline onto the pixel grid, which is exactly the half-pixel
+        // drift this screen is trying not to have.
+        g2.setRenderingHint(RenderingHints.KEY_STROKE_CONTROL, RenderingHints.VALUE_STROKE_PURE);
+    }
+
+    /** Rounded rectangle from a CSS-style corner radius (RoundRectangle2D wants the arc's full size). */
+    private static RoundRectangle2D.Double rr(double x, double y, double w, double h, double radius) {
+        return new RoundRectangle2D.Double(x, y, w, h, 2 * radius, 2 * radius);
+    }
+
+    private static RoundRectangle2D.Double rr(Rectangle2D box, double radius) {
+        return rr(box.getX(), box.getY(), box.getWidth(), box.getHeight(), radius);
+    }
+
+    /** A mockup coordinate moved onto the nearest device-pixel boundary, {@code k} being device pixels
+     *  per mockup px. Browsers do this to the edges of every box they paint; it's what keeps a border one
+     *  crisp pixel wide, instead of a blur spread over two, when the window isn't shown at exactly 100%
+     *  (and it never is here: 1100/1240, times whatever scaling Windows applies). */
+    private static double snap(double v, double k) {
+        return Math.floor(v * k + 0.5) / k;
+    }
+
+    /** The CSS box (x, y, w, h) with all four edges snapped - what its background and border cover. */
+    private static Rectangle2D.Double snapBox(double x, double y, double w, double h, double k) {
+        double left = snap(x, k);
+        double top = snap(y, k);
+        return new Rectangle2D.Double(left, top, snap(x + w, k) - left, snap(y + h, k) - top);
+    }
+
+    /** A CSS 1px border as it ends up on screen: a whole number of device pixels, never less than one. */
+    private static double hairline(double k) {
+        return Math.max(1, Math.floor(k + 1e-9)) / k;
+    }
+
+    /** CSS border of a rounded box: a band {@code width} thick just inside its edge. */
+    private static void border(Graphics2D g2, Rectangle2D box, double radius, double width, Color color) {
+        g2.setColor(color);
+        g2.setStroke(new BasicStroke((float) width));
+        g2.draw(
+            rr(
+                box.getX() + width / 2,
+                box.getY() + width / 2,
+                box.getWidth() - width,
+                box.getHeight() - width,
+                radius - width / 2));
+    }
+
+    private static Color alpha(Color color, double opacity) {
+        return new Color(color.getRed(), color.getGreen(), color.getBlue(), (int) Math.round(255 * opacity));
+    }
+
+    /** CSS {@code linear-gradient(<angle>deg, ...)} over {@code box}: 0deg points up, 90deg right, and
+     *  the gradient line is as long as it takes for the first/last stop to reach the box's corners. */
+    private static LinearGradientPaint cssGradient(Rectangle2D box, double degrees, float[] stops, Color[] colors) {
+        double angle = Math.toRadians(degrees);
+        double dx = Math.sin(angle);
+        double dy = -Math.cos(angle);
+        double half = (Math.abs(box.getWidth() * dx) + Math.abs(box.getHeight() * dy)) / 2;
+        Point2D start = new Point2D.Double(box.getCenterX() - dx * half, box.getCenterY() - dy * half);
+        Point2D end = new Point2D.Double(box.getCenterX() + dx * half, box.getCenterY() + dy * half);
+        return new LinearGradientPaint(start, end, stops, colors);
+    }
+
+    /** Strokes one of the mockup's 24x24 icons into a {@code size} px box at (x, y) - {@code strokeWidth}
+     *  is the SVG's own stroke-width, in its 24x24 units. */
+    private static void strokeIcon(Graphics2D g2, Shape icon, double x, double y, double size, double strokeWidth,
+        Color color, boolean roundJoins) {
+        AffineTransform saved = iconSpace(g2, x, y, size);
+        g2.setStroke(
+            new BasicStroke(
+                (float) strokeWidth,
+                BasicStroke.CAP_ROUND,
+                roundJoins ? BasicStroke.JOIN_ROUND : BasicStroke.JOIN_MITER,
+                4F));
+        g2.setColor(color);
+        g2.draw(icon);
+        g2.setTransform(saved);
+    }
+
+    /** Switches g2 to the 24x24 coordinates of an icon shown {@code size} px big at (x, y) - its corner
+     *  snapped to the device-pixel grid, like the box of an inline svg - and returns the transform to
+     *  restore afterwards. */
+    private static AffineTransform iconSpace(Graphics2D g2, double x, double y, double size) {
+        AffineTransform saved = g2.getTransform();
+        g2.translate(snap(x, saved.getScaleX()), snap(y, saved.getScaleY()));
+        g2.scale(size / 24, size / 24);
+        return saved;
+    }
+
+    private enum NavGlyph {
+        HOME,
+        NEWS,
+        SHOP,
+        CHAT,
+        GEAR
+    }
+
+    /** The mockup's inline SVG icons (Feather set, 24x24 viewBox), path data copied verbatim - drawing
+     *  the same curves is the only way to get the same icons, the earlier hand-approximated shapes were
+     *  one of the visible differences with the mockup. */
+    private static final class Icons {
+
+        static final Shape FLAME = Svg.path(
+            "M12 2c1.2 2 1.6 3.4.6 4.8C14 7 15 5.6 14.8 3.6 17.4 6 18 9 16.6 11.6c1.4-.2 2.2-1 2.6-2.2.9 2 .6 4.6-1.4"
+                + " 6.6-2.6 2.6-6.8 2.6-9.4 0-2.4-2.4-2.6-5.6-.6-8.2.4 1 1.2 1.6 2.2 1.8C9 7 8.6 4 12 2z");
+        static final Shape LOGOUT = Svg.path("M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9");
+        static final Shape BELL = Svg.path("M18 8a6 6 0 1 0-12 0c0 7-3 9-3 9h18s-3-2-3-9M13.73 21a2 2 0 0 1-3.46 0");
+        static final Shape MINIMIZE = Svg.path("M4 12H20");
+        static final Shape CLOSE = Svg.path("M5 5L19 19M19 5L5 19");
+        static final Shape HOME = Svg.path("M3 9l9-7 9 7M9 22V12h6v10M3 9v11a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V9");
+        static final Shape NEWS = Svg.path("M4 11a9 9 0 0 1 9 9M4 4a16 16 0 0 1 16 16");
+        static final Shape NEWS_DOT = new Ellipse2D.Double(3.6, 17.6, 2.8, 2.8);
+        static final Shape SHOP = Svg
+            .path("M6 2 3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4ZM3 6H21M16 10a4 4 0 0 1-8 0");
+        static final Shape CHAT = Svg.path(
+            "M21 11.5a8.38 8.38 0 0 1-4.5 7.4 8.5 8.5 0 0 1-9.3-1.1L3 21l1.9-5.7a8.38 8.38 0 0 1 2.4-10.9A8.5 8.5 0 0 1"
+                + " 21 11Z");
+        static final Shape GEAR = Svg.path(
+            "M15 12a3 3 0 1 1-6 0a3 3 0 1 1 6 0Z"
+                + "M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65"
+                + " 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2"
+                + " 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65"
+                + " 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9"
+                + " 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0"
+                + " 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.32 9a1.65 1.65 0 0 0 1.51 1H21a2 2"
+                + " 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z");
+        static final Shape DOWNLOAD = Svg.path("M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3");
+        static final Shape PLAY = Svg.path("M6 3.5 19.5 12 6 20.5Z");
+
+        // For the pages - same Feather set (their lines, circles and polylines written out as paths).
+        static final Shape ARROW_RIGHT = Svg.path("M5 12H19M12 5l7 7-7 7");
+        static final Shape EXTERNAL =
+            Svg.path("M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6M15 3h6v6M10 14 21 3");
+        static final Shape REFRESH = Svg
+            .path("M23 4V10H17M1 20V14H7M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15");
+        static final Shape ALERT = Svg.path(
+            "M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0zM12 9V13"
+                + "M12 17H12.01");
+        static final Shape AWARD =
+            Svg.path("M19 8a7 7 0 1 1-14 0a7 7 0 1 1 14 0ZM8.21 13.89 7 23 12 20 17 23 15.79 13.88");
+        static final Shape KEY = Svg.path(
+            "M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22"
+                + " 7l-3-3m-3.5 3.5L19 4");
+        static final Shape GIFT = Svg.path(
+            "M20 12V22H4V12M2 7H22V12H2ZM12 22V7M12 7H7.5a2.5 2.5 0 0 1 0-5C11 2 12 7 12 7zM12 7h4.5a2.5 2.5 0 0 0"
+                + " 0-5C13 2 12 7 12 7z");
+        static final Shape STAR = Svg.path(
+            "M12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26Z");
+        static final Shape ZAP = Svg.path("M13 2 3 14H12L11 22 21 10H12Z");
+        static final Shape PACKAGE = Svg.path(
+            "M16.5 9.4 7.5 4.21M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1"
+                + " 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16zM3.27 6.96 12 12.01 20.73 6.96M12 22.08V12");
+        static final Shape SHIELD = Svg.path("M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z");
+        static final Shape HEART = Svg.path(
+            "M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12"
+                + " 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z");
+        static final Shape USERS = Svg.path(
+            "M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2M13 7a4 4 0 1 1-8 0a4 4 0 1 1 8 0ZM23 21v-2a4 4 0 0"
+                + " 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75");
+        static final Shape FLAG = Svg.path("M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1zM4 22V15");
+        static final Shape CALENDAR =
+            Svg.path("M5 4H19a2 2 0 0 1 2 2V20a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2ZM16 2V6M8 2V6M3 10H21");
+
+        private Icons() {}
+
+        /** The icons pages.json can ask for by name ({@code "icon": "key"}) - Feather's own names. */
+        static Shape named(String name, Shape otherwise) {
+            switch (name == null ? "" : name.toLowerCase(java.util.Locale.ROOT)) {
+                case "award":
+                    return AWARD;
+                case "key":
+                    return KEY;
+                case "gift":
+                    return GIFT;
+                case "star":
+                    return STAR;
+                case "zap":
+                    return ZAP;
+                case "package":
+                    return PACKAGE;
+                case "shield":
+                    return SHIELD;
+                case "heart":
+                    return HEART;
+                case "users":
+                    return USERS;
+                case "flag":
+                    return FLAG;
+                case "calendar":
+                    return CALENDAR;
+                case "bell":
+                    return BELL;
+                case "chat":
+                    return CHAT;
+                case "bag":
+                    return SHOP;
+                case "home":
+                    return HOME;
+                default:
+                    return otherwise;
+            }
+        }
+
+        static Shape of(NavGlyph glyph) {
+            switch (glyph) {
+                case HOME:
+                    return HOME;
+                case NEWS:
+                    return NEWS;
+                case SHOP:
+                    return SHOP;
+                case CHAT:
+                    return CHAT;
+                default:
+                    return GEAR;
+            }
+        }
+    }
+
+    /** Just enough of the SVG path grammar for {@link Icons}: M L H V C S A Z, absolute and relative,
+     *  with the compact number forms icon sets use ("-.2", "1.4.6", arc flags glued to what follows). */
+    private static final class Svg {
+
+        private final String data;
+        private int at;
+
+        private Svg(String data) {
+            this.data = data;
+        }
+
+        static Path2D.Double path(String data) {
+            return new Svg(data).parse();
+        }
+
+        private Path2D.Double parse() {
+            Path2D.Double path = new Path2D.Double();
+            double x = 0;
+            double y = 0;
+            double startX = 0;
+            double startY = 0;
+            double controlX = 0;
+            double controlY = 0;
+            char command = 'M';
+            char previous = ' ';
+            while (true) {
+                skipSeparators();
+                if (at >= data.length()) {
+                    return path;
+                }
+                if (Character.isLetter(data.charAt(at))) {
+                    command = data.charAt(at++);
+                } else if (command == 'M') {
+                    command = 'L'; // further coordinate pairs after a moveTo are implicit lineTo's
+                } else if (command == 'm') {
+                    command = 'l';
+                }
+                boolean relative = Character.isLowerCase(command);
+                double ox = relative ? x : 0;
+                double oy = relative ? y : 0;
+                char kind = Character.toUpperCase(command);
+                switch (kind) {
+                    case 'M':
+                        x = ox + number();
+                        y = oy + number();
+                        path.moveTo(x, y);
+                        startX = x;
+                        startY = y;
+                        break;
+                    case 'L':
+                        x = ox + number();
+                        y = oy + number();
+                        path.lineTo(x, y);
+                        break;
+                    case 'H':
+                        x = ox + number();
+                        path.lineTo(x, y);
+                        break;
+                    case 'V':
+                        y = oy + number();
+                        path.lineTo(x, y);
+                        break;
+                    case 'C':
+                    case 'S': {
+                        double x1;
+                        double y1;
+                        if (kind == 'C') {
+                            x1 = ox + number();
+                            y1 = oy + number();
+                        } else {
+                            // smooth curveTo: first control point mirrors the previous curve's second one
+                            boolean afterCurve = previous == 'C' || previous == 'S';
+                            x1 = afterCurve ? 2 * x - controlX : x;
+                            y1 = afterCurve ? 2 * y - controlY : y;
+                        }
+                        controlX = ox + number();
+                        controlY = oy + number();
+                        x = ox + number();
+                        y = oy + number();
+                        path.curveTo(x1, y1, controlX, controlY, x, y);
+                        break;
+                    }
+                    case 'A': {
+                        double rx = number();
+                        double ry = number();
+                        double rotation = number();
+                        boolean largeArc = flag();
+                        boolean sweep = flag();
+                        double ex = ox + number();
+                        double ey = oy + number();
+                        arc(path, x, y, rx, ry, rotation, largeArc, sweep, ex, ey);
+                        x = ex;
+                        y = ey;
+                        break;
+                    }
+                    case 'Z':
+                        path.closePath();
+                        x = startX;
+                        y = startY;
+                        break;
+                    default:
+                        throw new IllegalArgumentException("Unsupported SVG path command: " + command);
+                }
+                previous = kind;
+            }
+        }
+
+        private void skipSeparators() {
+            while (at < data.length() && (data.charAt(at) == ' ' || data.charAt(at) == ',')) {
+                at++;
+            }
+        }
+
+        private double number() {
+            skipSeparators();
+            int start = at;
+            if (at < data.length() && (data.charAt(at) == '-' || data.charAt(at) == '+')) {
+                at++;
+            }
+            boolean seenDot = false;
+            while (at < data.length()) {
+                char c = data.charAt(at);
+                if (c == '.' && !seenDot) {
+                    seenDot = true;
+                } else if (c < '0' || c > '9') {
+                    break;
+                }
+                at++;
+            }
+            return Double.parseDouble(data.substring(start, at));
+        }
+
+        private boolean flag() {
+            skipSeparators();
+            return data.charAt(at++) == '1';
+        }
+
+        /** SVG elliptical arc (endpoint form) as cubic Béziers - the conversion from the SVG spec's
+         *  implementation notes (F.6.5), one curve per quarter turn at most. */
+        private static void arc(Path2D.Double path, double x0, double y0, double rx, double ry, double rotation,
+            boolean largeArc, boolean sweep, double x, double y) {
+            if (rx == 0 || ry == 0 || (x0 == x && y0 == y)) {
+                path.lineTo(x, y);
+                return;
+            }
+            rx = Math.abs(rx);
+            ry = Math.abs(ry);
+            double phi = Math.toRadians(rotation);
+            double cos = Math.cos(phi);
+            double sin = Math.sin(phi);
+            double hx = (x0 - x) / 2;
+            double hy = (y0 - y) / 2;
+            double px = cos * hx + sin * hy;
+            double py = -sin * hx + cos * hy;
+            double lambda = px * px / (rx * rx) + py * py / (ry * ry);
+            if (lambda > 1) {
+                rx *= Math.sqrt(lambda);
+                ry *= Math.sqrt(lambda);
+            }
+            double numerator = rx * rx * ry * ry - rx * rx * py * py - ry * ry * px * px;
+            double denominator = rx * rx * py * py + ry * ry * px * px;
+            double factor = Math.sqrt(Math.max(0, numerator / denominator)) * (largeArc == sweep ? -1 : 1);
+            double cxp = factor * rx * py / ry;
+            double cyp = -factor * ry * px / rx;
+            double cx = cos * cxp - sin * cyp + (x0 + x) / 2;
+            double cy = sin * cxp + cos * cyp + (y0 + y) / 2;
+            double theta = Math.atan2((py - cyp) / ry, (px - cxp) / rx);
+            double delta = Math.atan2((-py - cyp) / ry, (-px - cxp) / rx) - theta;
+            if (sweep && delta < 0) {
+                delta += 2 * Math.PI;
+            } else if (!sweep && delta > 0) {
+                delta -= 2 * Math.PI;
+            }
+            int segments = (int) Math.ceil(Math.abs(delta) / (Math.PI / 2) - 1e-9);
+            double step = delta / segments;
+            double handle = 4.0 / 3.0 * Math.tan(step / 4);
+            for (int i = 0; i < segments; i++) {
+                double a1 = theta + i * step;
+                double a2 = a1 + step;
+                double[] c1 = {Math.cos(a1) - handle * Math.sin(a1), Math.sin(a1) + handle * Math.cos(a1)};
+                double[] c2 = {Math.cos(a2) + handle * Math.sin(a2), Math.sin(a2) - handle * Math.cos(a2)};
+                double[] end = {Math.cos(a2), Math.sin(a2)};
+                path.curveTo(
+                    cx + cos * rx * c1[0] - sin * ry * c1[1],
+                    cy + sin * rx * c1[0] + cos * ry * c1[1],
+                    cx + cos * rx * c2[0] - sin * ry * c2[1],
+                    cy + sin * rx * c2[0] + cos * ry * c2[1],
+                    cx + cos * rx * end[0] - sin * ry * end[1],
+                    cy + sin * rx * end[0] + cos * ry * end[1]);
+            }
+        }
+    }
+
+    /** The handful of image operations CSS gives the mockup for free and Java2D doesn't: gaussian blur
+     *  (backdrop-filter, box-shadow, drop-shadow) and a decent downscale. */
+    private static final class Fx {
+
+        private Fx() {}
+
+        /** Standard normal cumulative distribution (Abramowitz &amp; Stegun 7.1.26, accurate to ~1e-7). */
+        static double normalCdf(double z) {
+            double x = Math.abs(z) / Math.sqrt(2);
+            double t = 1 / (1 + 0.3275911 * x);
+            double poly = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592)
+                * t;
+            double erf = 1 - poly * Math.exp(-x * x);
+            return z >= 0 ? 0.5 * (1 + erf) : 0.5 * (1 - erf);
+        }
+
+        /** How much of the segment [from, to] a gaussian centered on {@code x} covers (0..1) - i.e. the
+         *  profile of a blurred rectangle along one axis, which is all the box-shadow of a rectangle is. */
+        static double coverage(double x, double from, double to, double sigma) {
+            return normalCdf((x - from) / sigma) - normalCdf((x - to) / sigma);
+        }
+
+        /** Gaussian blur of one w*h plane, in place, transparent/zero beyond the edges. Large radii use
+         *  the three-box-blur approximation browsers use too (cost independent of the radius). */
+        static void blur(float[] plane, int w, int h, double sigma) {
+            if (sigma < 0.1 || w <= 0 || h <= 0) {
+                return;
+            }
+            float[] line = new float[Math.max(w, h)];
+            if (sigma < 2) {
+                int radius = (int) Math.ceil(sigma * 3);
+                float[] kernel = new float[2 * radius + 1];
+                float total = 0;
+                for (int i = -radius; i <= radius; i++) {
+                    kernel[i + radius] = (float) Math.exp(-(i * i) / (2 * sigma * sigma));
+                    total += kernel[i + radius];
+                }
+                for (int i = 0; i < kernel.length; i++) {
+                    kernel[i] /= total;
+                }
+                for (int y = 0; y < h; y++) {
+                    convolveLine(plane, y * w, 1, w, kernel, line);
+                }
+                for (int x = 0; x < w; x++) {
+                    convolveLine(plane, x, w, h, kernel, line);
+                }
+                return;
+            }
+            int d = (int) Math.floor(sigma * 3 * Math.sqrt(2 * Math.PI) / 4 + 0.5);
+            int[][] passes = d % 2 == 1 ? new int[][] {{d / 2, d / 2}, {d / 2, d / 2}, {d / 2, d / 2}}
+                : new int[][] {{d / 2, d / 2 - 1}, {d / 2 - 1, d / 2}, {d / 2, d / 2}};
+            for (int[] pass : passes) {
+                for (int y = 0; y < h; y++) {
+                    boxLine(plane, y * w, 1, w, pass[0], pass[1], line);
+                }
+                for (int x = 0; x < w; x++) {
+                    boxLine(plane, x, w, h, pass[0], pass[1], line);
+                }
+            }
+        }
+
+        private static void convolveLine(float[] plane, int offset, int stride, int n, float[] kernel, float[] line) {
+            int radius = kernel.length / 2;
+            for (int i = 0; i < n; i++) {
+                float sum = 0;
+                for (int j = Math.max(0, i - radius); j <= Math.min(n - 1, i + radius); j++) {
+                    sum += plane[offset + j * stride] * kernel[j - i + radius];
+                }
+                line[i] = sum;
+            }
+            for (int i = 0; i < n; i++) {
+                plane[offset + i * stride] = line[i];
+            }
+        }
+
+        /** Running mean over [i - left, i + right] along one row or column. */
+        private static void boxLine(float[] plane, int offset, int stride, int n, int left, int right, float[] line) {
+            float norm = 1F / (left + right + 1);
+            float sum = 0;
+            for (int i = 0; i <= right && i < n; i++) {
+                sum += plane[offset + i * stride];
+            }
+            for (int i = 0; i < n; i++) {
+                line[i] = sum * norm;
+                int entering = i + 1 + right;
+                if (entering < n) {
+                    sum += plane[offset + entering * stride];
+                }
+                int leaving = i - left;
+                if (leaving >= 0) {
+                    sum -= plane[offset + leaving * stride];
+                }
+            }
+            for (int i = 0; i < n; i++) {
+                plane[offset + i * stride] = line[i];
+            }
+        }
+
+        /** {@code source} halved as many times as it can be without going under w x h. A single bilinear
+         *  drawImage from a much bigger picture only ever looks at 4 source pixels per output pixel and
+         *  comes out jagged (the 900px logo shown ~370px wide is the case that matters) - halving first
+         *  leaves less than a 2x reduction for that last step. */
+        static BufferedImage halveToward(Image source, double w, double h) {
+            int sw = source.getWidth(null);
+            int sh = source.getHeight(null);
+            BufferedImage current = step(source, sw, sh);
+            while (sw / 2 >= w && sh / 2 >= h) {
+                sw /= 2;
+                sh /= 2;
+                current = step(current, sw, sh);
+            }
+            return current;
+        }
+
+        /** {@code source} resampled to exactly w x h. */
+        static BufferedImage resize(Image source, int w, int h) {
+            BufferedImage current = halveToward(source, w, h);
+            return current.getWidth() == w && current.getHeight() == h ? current : step(current, w, h);
+        }
+
+        private static BufferedImage step(Image source, int w, int h) {
+            BufferedImage out = new BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB_PRE);
+            Graphics2D g = out.createGraphics();
+            g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+            g.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY);
+            g.drawImage(source, 0, 0, w, h, null);
+            g.dispose();
+            return out;
+        }
+
+        /** The pixels of a TYPE_INT_* image, live: reads and writes go straight to the image, which is
+         *  many times faster than getRGB/setRGB over a whole picture. Only for scratch images - Java2D
+         *  stops accelerating an image whose buffer has been handed out. */
+        static int[] pixels(BufferedImage image) {
+            return ((DataBufferInt) image.getRaster()
+                .getDataBuffer()).getData();
+        }
+    }
+
+    /** A pre-rendered picture at the screen's real pixel density, and where its top-left corner goes
+     *  (in device pixels from the card's own top-left corner). */
+    private static final class Sprite {
+
+        final BufferedImage image;
+        final int x;
+        final int y;
+
+        Sprite(BufferedImage image, int x, int y) {
+            this.image = image;
+            this.x = x;
+            this.y = y;
+        }
+    }
+
+    /** The shape of a frosted panel as coverage (0..255 per device pixel, row by row) - what an ember
+     *  passing behind the panel is cut out with. (x, y): its top-left corner, in device pixels from the
+     *  card's. */
+    private static final class Mask {
+
+        final int x;
+        final int y;
+        final int w;
+        final int h;
+        final byte[] coverage;
+
+        Mask(int x, int y, int w, int h, byte[] coverage) {
+            this.x = x;
+            this.y = y;
+            this.w = w;
+            this.h = h;
+            this.coverage = coverage;
+        }
+    }
+
+    /** The cards of a page, as the pictures of their glass and as masks. */
+    private static final class Panels {
+
+        final List<Sprite> glass = new ArrayList<>();
+        final List<Mask> masks = new ArrayList<>();
+    }
+
+    /** The whole main screen. Children are only the things the player interacts with (pseudo field,
+     *  Jouer, nav/window icons, link pills, a page's clickable spots); everything else is painted here,
+     *  back to front in the same stacking order as the mockup's markup:
+     *
+     *  <pre>
+     *  .bg (image + dark veil + ember glow) -> .vignette -> .embers -> logo with its drop shadows
+     *    -> frosted-glass panels (sidebar, profile pill, link pills) -> glows -> text and icons
+     *  </pre>
+     *
+     *  <p>
+     *  Anything that needs a blur (the veil's vignette, backdrop-filter, box-shadow, drop-shadow) is
+     *  rendered once into a {@link Sprite} at the screen's pixel density and then just blitted, and the
+     *  animation only ever repaints the few pixels around each ember (see {@link #tick}), so the drifting
+     *  embers cost next to nothing.
+     *
+     *  <p>
+     *  The nav rail swaps the home column (logo, link pills, tagline) for one of three pages - see
+     *  {@link View} and the "pages" section at the end of this class. Everything else stays put: top
+     *  bar, rail, and the status row + Jouer, so the game can be started from any of them. */
+    private final class MainCard extends JPanel {
+
+        // -Dfurymc.noMotion=true freezes the embers and the Jouer sheen (static picture, no timer).
+        private final boolean motion = !Boolean.getBoolean("furymc.noMotion");
+
+        // Swing px per mockup px (see doLayout).
+        private double s = MAIN_WIDTH / Mock.W;
+
+        // The mockup's font sizes, in its CSS px.
+        private final Font brandFont = Fonts.CINZEL_800.deriveFont(12.5F);
+        private final Font avatarFont = Fonts.CINZEL_800.deriveFont(11F);
+        private final Font nameFont = Fonts.RAJDHANI_600.deriveFont(13.5F);
+        private final Font linkFont = Fonts.RAJDHANI_600.deriveFont(13.5F);
+        private final Font taglineFont = Fonts.RAJDHANI_500.deriveFont(14.5F);
+        private final Font taglineLeadFont = Fonts.RAJDHANI_600.deriveFont(14.5F);
+        private final Font statusFont = Fonts.RAJDHANI_600.deriveFont(12F);
+        private final Font statusStrongFont = Fonts.RAJDHANI_700.deriveFont(12F);
+        private final Font statusSepFont = Fonts.RAJDHANI_500.deriveFont(11F);
+        private final Font versionFont = Fonts.RAJDHANI_500.deriveFont(11F);
+        private final Font versionStrongFont = Fonts.RAJDHANI_600.deriveFont(11F);
+
+        // Cinzel's pair kerning for the two brand words, in em (F-U 0, U-R -15, R-Y -42; M-C -7).
+        private final double[] kerningFury = {0, -0.015, -0.042};
+        private final double[] kerningMc = {-0.007};
+
+        private final NavIconButton[] nav = new NavIconButton[5];
+        private final LinkPill[] links = new LinkPill[3];
+        private final HoverLogo logoHotspot = new HoverLogo();
+        private final BellIcon bell = new BellIcon();
+        private final WindowControlButton minimizeButton = new WindowControlButton(false);
+        private final WindowControlButton closeButton = new WindowControlButton(true);
+        private final EditPseudoIcon editIcon = new EditPseudoIcon();
+
+        // Results of doLayout, in mockup px.
+        private double pillX = 560.688;
+        private double pillW = 117.594;
+        private double logoTop = 180.234;
+        private double logoH = 253.859;
+        private double linksTop = 442.094;
+        private double taglineTop = 496.094;
+        private final Rectangle2D.Double[] linkBoxes =
+            {new Rectangle2D.Double(), new Rectangle2D.Double(), new Rectangle2D.Double()};
+        private List<List<Run>> taglineLines;
+
+        // Pre-rendered layers (see ensureLayers).
+        private Image backgroundSource;
+        private Image logoSource;
+        private double layersDensity;
+        private String layersLayout;
+        private Sprite backdrop;
+        private Sprite logo;
+        private Sprite sidebarGlass;
+        private Sprite pillGlass;
+        private String pillGlassLayout;
+        private final Sprite[] linkGlass = new Sprite[3];
+        private Sprite navGlow;
+        private Sprite playGlow;
+        private Sprite bellGlow;
+        private final Sprite[] dotGlow = new Sprite[3];
+        private BufferedImage ember;
+        // The same dot as seen through frosted glass (blurred) - as a sprite, and as the coverage that
+        // sprite was made from (emberSoftSize² values), for when a panel's edge cuts through it.
+        private BufferedImage emberSoftSprite;
+        private float[] emberSoft;
+        private int emberSoftSize;
+
+        // The frosted panels, for the embers that drift behind them: {shape, the same as an antialiased
+        // mask, how much of an ember still shows through the panel's tint}.
+        private Shape[] glassShapes = new Shape[0];
+        private Mask[] glassMasks = new Mask[0];
+        private float[] glassTransmission = new float[0];
+        private Mask sidebarMask;
+        private Mask pillMask;
+        private final Mask[] linkMasks = new Mask[3];
+        private BufferedImage emberScratch;
+        private int[] emberScratchPixels;
+
+        // The text, icons and hairlines the card draws itself, each kept as a pre-rendered picture.
+        private final Zone topBarZone = new Zone(this::paintTopBar);
+        private final Zone sidebarZone = new Zone(this::paintSidebar);
+        private final Zone taglineZone = new Zone(this::paintTagline);
+        private final Zone bottomBarZone = new Zone(this::paintBottomBar);
+        private final Zone[] zones = {topBarZone, sidebarZone, taglineZone, bottomBarZone};
+
+        private final Timer clock = new Timer(33, e -> tick());
+        private long startNanos = System.nanoTime();
+        // The moment (seconds since start) the animation is drawn at - advanced by tick() only, so that a
+        // repaint for any other reason finds the embers exactly where the last frame left them.
+        private double frameTime;
+        // Where each ember was painted last (Swing px), i.e. what to repaint to erase it.
+        private final Rectangle[] emberDirty = new Rectangle[26];
+        // .ember-dot: {left (0..1), animation-delay (s), animation-duration (s), --drift (px)}
+        private final double[][] embers = new double[26][];
+        private float logoZoom = 1F;
+
+        // Which screen the column right of the rail shows, and - when that's a page - the page as laid
+        // out by contentChanged(): its frosted cards (mockup px), what gets painted on them, and the
+        // spots that answer the mouse.
+        private View view = View.HOME;
+        private float viewFade = 1F; // 0 -> 1 while the screen just switched to fades in
+        private double navMarker; // the slot the rail's "you are here" marker is at; it slides
+        private final Timer viewClock = new Timer(15, e -> viewTick());
+        private final Zone pageZone = new Zone(this::paintPage);
+        private final List<RoundRectangle2D.Double> pageCards = new ArrayList<>();
+        private final List<java.util.function.Consumer<Graphics2D>> pageInk = new ArrayList<>();
+        private final List<PageSpot> spots = new ArrayList<>();
+        private final List<Sprite> pageGlass = new ArrayList<>();
+        private String pageCardsKey = "";
+        private String glassLayout;
+        private Shape pillShape;
+        // Going back to a page already seen shouldn't cost anything: its cards' glass and its painted
+        // content are kept - the first by the cards' geometry, the second until contentChanged().
+        private BufferedImage frost;
+        private final Map<String, Panels> pageGlassKept = new HashMap<>();
+        private final Sprite[] pageInkKept = new Sprite[View.values().length];
+        private final Sprite[] linkGlow = new Sprite[3];
+
+        // The pages' type scale (mockup px), built on the main screen's two families.
+        private final Font overlineFont = Fonts.RAJDHANI_600.deriveFont(11.5F);
+        private final Font pageTitleFont = Fonts.CINZEL_800.deriveFont(26F);
+        private final Font chipFont = Fonts.RAJDHANI_700.deriveFont(11F);
+        private final Font dateFont = Fonts.RAJDHANI_500.deriveFont(12.5F);
+        private final Font headlineFont = Fonts.RAJDHANI_700.deriveFont(24F);
+        private final Font bodyFont = Fonts.RAJDHANI_500.deriveFont(14.5F);
+        private final Font cardTitleFont = Fonts.RAJDHANI_700.deriveFont(17F);
+        private final Font cardTextFont = Fonts.RAJDHANI_500.deriveFont(13.5F);
+        private final Font shopNameFont = Fonts.RAJDHANI_700.deriveFont(19F);
+        private final Font priceFont = Fonts.RAJDHANI_700.deriveFont(20F);
+        private final Font moreFont = Fonts.RAJDHANI_600.deriveFont(13.5F);
+        private final Font buttonFont = Fonts.RAJDHANI_700.deriveFont(15.5F);
+
+        MainCard() {
+            setLayout(null);
+            setOpaque(true);
+            setBackground(Color.BLACK);
+
+            // Inline-editable pseudo inside the profile pill - same field/logic as before (see
+            // savePseudoField), the pill around it now grows and shrinks with the name like the mockup's.
+            pseudoField = new PseudoField(config.getUsername());
+            pseudoField.setOpaque(false);
+            pseudoField.setBorder(null);
+            pseudoField.setForeground(INK);
+            pseudoField.setCaretColor(EMBER_BRIGHT);
+            pseudoField.setSelectionColor(alpha(EMBER, 0.45));
+            pseudoField.setSelectedTextColor(Color.WHITE);
+            pseudoField.setFont(Fonts.RAJDHANI_600.deriveFont((float) (13.5 * s)));
+            // Grayscale antialiasing like the painted text around it, whatever the desktop's own setting.
+            pseudoField.putClientProperty(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
+            pseudoField.addFocusListener(new FocusAdapter() {
+
+                @Override
+                public void focusGained(FocusEvent e) {
+                    pseudoChanged();
+                }
+
+                @Override
+                public void focusLost(FocusEvent e) {
+                    savePseudoField();
+                    pseudoChanged();
+                }
+            });
+            pseudoField.addActionListener(e -> {
+                savePseudoField();
+                playButton.requestFocusInWindow();
+            });
+            pseudoField.getDocument()
+                .addDocumentListener(new DocumentListener() {
+
+                    @Override
+                    public void insertUpdate(DocumentEvent e) {
+                        pseudoChanged();
+                    }
+
+                    @Override
+                    public void removeUpdate(DocumentEvent e) {
+                        pseudoChanged();
+                    }
+
+                    @Override
+                    public void changedUpdate(DocumentEvent e) {
+                        pseudoChanged();
+                    }
+                });
+            add(pseudoField);
+
+            // The mockup's "logout" glyph - there's no real account to log out of in an offline-mode
+            // launcher, so clicking it does the closest thing: focus + select the pseudo to change it.
+            editIcon.setToolTipText("Modifier le pseudo");
+            editIcon.addMouseListener(new MouseAdapter() {
+
+                @Override
+                public void mouseClicked(MouseEvent e) {
+                    pseudoField.requestFocusInWindow();
+                    pseudoField.selectAll();
+                }
+            });
+            add(editIcon);
+
+            // Decorative only (no real notification feed exists to report on), kept since the reference
+            // DA places one here.
+            bell.setToolTipText("Aucune notification");
+            add(bell);
+            minimizeButton.addActionListener(e -> FuryMcLauncher.this.setState(JFrame.ICONIFIED));
+            add(minimizeButton);
+            closeButton.addActionListener(
+                e -> FuryMcLauncher.this
+                    .dispatchEvent(new WindowEvent(FuryMcLauncher.this, WindowEvent.WINDOW_CLOSING)));
+            add(closeButton);
+
+            // Accueil/Actualités/Boutique/Discord each show their screen (see View, declared in the same
+            // order), then Paramètres at the bottom opens its dialog as before.
+            String[] tooltips = {"Accueil / Jouer", "Actualités", "Boutique", "Communauté Discord", "Paramètres"};
+            for (NavGlyph glyph : NavGlyph.values()) {
+                int slot = glyph.ordinal();
+                nav[slot] = new NavIconButton(glyph, slot, tooltips[slot]);
+                if (glyph == NavGlyph.GEAR) {
+                    nav[slot].addActionListener(e -> openSettings());
+                } else {
+                    nav[slot].addActionListener(e -> show(View.values()[slot]));
+                }
+                add(nav[slot]);
+            }
+
+            // Discord/Site Web/Boutique: where they lead comes from pages.json (see followLink) - still
+            // no address guessed or hardcoded here.
+            links[0] = new LinkPill("Discord", false, 0);
+            links[1] = new LinkPill("Site Web", false, 1);
+            links[2] = new LinkPill("Boutique", true, 2);
+            for (LinkPill link : links) {
+                add(link);
+            }
+
+            add(logoHotspot);
+
+            playButton = new PlayButton();
+            playButton.addActionListener(e -> onPlay());
+            add(playButton);
+
+            // Generous rectangles: they have to hold the glows too (bell dot, nav bar, Jouer's shadow).
+            topBarZone.bounds(0, 0, Mock.W, 76);
+            sidebarZone.bounds(
+                0,
+                Mock.NAV_Y[0] - 20,
+                Mock.NAV_X + Mock.NAV + 4,
+                Mock.NAV_Y[View.values().length - 1] - Mock.NAV_Y[0] + Mock.NAV + 40);
+            pageZone.bounds(Page.X - 4, 84, Page.W + 8, Page.BOTTOM + 4 - 84);
+            bottomBarZone.bounds(60, Mock.STATUS_DOT_Y - 20, Mock.BAR_RIGHT - 56, Mock.H - Mock.STATUS_DOT_Y + 20);
+
+            Random random = new Random();
+            for (int i = 0; i < embers.length; i++) {
+                // Same ranges as the mockup's script: left 0-100%, delay 0-10s, duration 7-13s, drift +-30px.
+                embers[i] = new double[] {random.nextDouble(), random.nextDouble() * 10, 7 + random.nextDouble() * 6,
+                    Math.round(random.nextDouble() * 60 - 30)};
+            }
+        }
+
+        /** Loads the artwork and pre-renders every layer for the size this card is about to be shown at.
+         *  Takes a few hundred ms, so it's called behind the loading card's last status line (see
+         *  beginTransitionToMain) rather than left to the first paint - that would be in the middle of
+         *  the fade, with no window on screen. */
+        void prepare() {
+            try {
+                loadArtwork();
+            } catch (LauncherException e) {
+                // A missing image: start() is about to run into it again and that's where it gets
+                // reported - once.
+                return;
+            }
+            layoutFor(MAIN_SIZE.width);
+            ensureLayers(screenScale() * s);
+        }
+
+        /** How many device pixels Windows gives one Swing pixel on this screen (1.25 at "125%", ...). */
+        private double screenScale() {
+            GraphicsConfiguration gc = getGraphicsConfiguration();
+            return gc == null ? 1 : gc.getDefaultTransform()
+                .getScaleX();
+        }
+
+        /** Called when this card becomes the visible one (see transitionToMain, which runs while the
+         *  window is still faded out): makes sure the layers are there (a no-op after prepare()), hands
+         *  the keyboard to Jouer and starts the embers. */
+        void start() {
+            loadArtwork();
+            FuryMcLauncher.this.validate();
+            ensureLayers(screenScale() * s);
+            startNanos = System.nanoTime();
+            // Jouer gets the keyboard, not the pseudo field as before: the screen comes up without a
+            // blinking caret in the profile pill (as in the mockup), and Espace starts the game. A player
+            // with no pseudo yet still lands straight in the field.
+            if (pseudoField.getText()
+                .trim()
+                .isEmpty()) {
+                pseudoField.requestFocusInWindow();
+            } else {
+                playButton.requestFocusInWindow();
+            }
+            if (motion) {
+                clock.start();
+                // No point repainting 30 times a second into a minimized window.
+                FuryMcLauncher.this.addWindowListener(new WindowAdapter() {
+
+                    @Override
+                    public void windowIconified(WindowEvent e) {
+                        clock.stop();
+                    }
+
+                    @Override
+                    public void windowDeiconified(WindowEvent e) {
+                        clock.start();
+                    }
+                });
+            }
+        }
+
+        private void loadArtwork() {
+            if (backgroundSource == null) {
+                backgroundSource = loadImage("/background.png");
+                logoSource = loadImage("/logo.png");
+            }
+        }
+
+        private void pseudoChanged() {
+            revalidate();
+            refresh();
+        }
+
+        /** To call after changing anything the card itself draws (status row, version, pseudo, bell
+         *  hover...): its text and icons are kept as pre-rendered {@link Zone}s, a plain repaint() would
+         *  just show the old ones again. */
+        void refresh() {
+            for (Zone zone : zones) {
+                zone.sprite = null;
+            }
+            repaint();
+        }
+
+        // ---- layout -------------------------------------------------------------------------------
+
+        /** Places a child on the mockup rectangle (x, y, w, h), grown by {@code slack} mockup px on every
+         *  side (a bigger click target than the 16px glyph the mockup draws, for the icons). */
+        private void place(JComponent child, double x, double y, double w, double h, double slack) {
+            int left = (int) Math.floor((x - slack) * s);
+            int top = (int) Math.floor((y - slack) * s);
+            int right = (int) Math.ceil((x + w + slack) * s);
+            int bottom = (int) Math.ceil((y + h + slack) * s);
+            child.setBounds(left, top, right - left, bottom - top);
+        }
+
+        @Override
+        public void doLayout() {
+            if (getWidth() > 0) {
+                layoutFor(getWidth());
+            }
+        }
+
+        /** The mockup's layout, redone by hand for a card {@code width} Swing px wide: its boxes are
+         *  either at fixed places or follow from the width of a piece of text, so there's nothing a
+         *  layout manager would add here. */
+        private void layoutFor(int width) {
+            s = width / Mock.W;
+
+            // .topbar { justify-content: space-between }: brand | profile pill | window controls - the
+            // pill is as wide as its content, and sits where the leftover space is split evenly.
+            Font fieldFont = Fonts.RAJDHANI_600.deriveFont((float) (13.5 * s));
+            if (!fieldFont.equals(pseudoField.getFont())) {
+                pseudoField.setFont(fieldFont);
+            }
+            FontMetrics fieldMetrics = pseudoField.getFontMetrics(fieldFont);
+            // The name is as wide as the mockup's label, except while it's being typed: the text field
+            // lays its glyphs out on whole pixels (a little wider) and needs room for the caret.
+            double nameWidth = pseudoField.isFocusOwner()
+                ? Math.min((fieldMetrics.stringWidth(pseudoField.getText()) + 2) / s, Mock.NAME_MAX)
+                : pseudoLabel().width;
+            nameWidth = Math.max(nameWidth, 24);
+            double wordsWidth =
+                Math.max(label("FURY", brandFont, 1, kerningFury).width, label("MC", brandFont, 1, kerningMc).width);
+            double brandWidth = Mock.BRAND_MARK + Mock.BRAND_GAP + wordsWidth;
+            // .profile-pill { padding: 6px 14px 6px 6px; gap: 9px; border: 1px }: border + padding + avatar
+            // 26 + gap + name + gap + logout icon (2px margin + 13) + padding + border
+            pillW = 1 + 6 + 26 + 9 + nameWidth + 9 + 2 + 13 + 14 + 1;
+            double leftover = Mock.IN_W - 2 * 20 - brandWidth - pillW - Mock.WINCTL_W;
+            pillX = Mock.BRAND_X + brandWidth + leftover / 2;
+
+            int nameBaseline = (int) Math.round((Mock.PILL_Y + Mock.NAME_BASELINE) * s);
+            pseudoField.setBounds(
+                (int) Math.floor((pillX + Mock.NAME_X) * s),
+                nameBaseline - fieldMetrics.getAscent(),
+                (int) Math.ceil(nameWidth * s) + 1,
+                fieldMetrics.getHeight());
+            place(editIcon, pillX + pillW - 28, Mock.PILL_Y + 13.5, 13, 13, 5);
+            place(bell, Mock.BELL_X, Mock.ICON_Y, Mock.ICON, Mock.ICON, 5);
+            place(minimizeButton, Mock.MINIMIZE_X, Mock.ICON_Y, Mock.ICON, Mock.ICON, 7);
+            place(closeButton, Mock.CLOSE_X, Mock.ICON_Y, Mock.ICON, Mock.ICON, 7);
+
+            for (int i = 0; i < nav.length; i++) {
+                place(nav[i], Mock.NAV_X, Mock.NAV_Y[i], Mock.NAV, Mock.NAV, 0);
+            }
+
+            // .content { justify-content: center; align-items: center }: logo, link pills, tagline
+            if (taglineLines == null) {
+                taglineLines = wrapTagline();
+            }
+            if (logoSource != null) {
+                logoH = Mock.LOGO_W * logoSource.getHeight(null) / logoSource.getWidth(null);
+            }
+            double taglineH = taglineLines.size() * Mock.TAGLINE_LINE;
+            double columnH = logoH + Mock.LOGO_GAP + Mock.LINK_H + Mock.LINKS_GAP_BELOW + taglineH;
+            logoTop = Mock.CONTENT_CY - columnH / 2;
+            linksTop = logoTop + logoH + Mock.LOGO_GAP;
+            taglineTop = linksTop + Mock.LINK_H + Mock.LINKS_GAP_BELOW;
+            taglineZone
+                .bounds(Mock.CONTENT_CX - Mock.TAGLINE_W / 2 - 4, taglineTop - 4, Mock.TAGLINE_W + 8, taglineH + 8);
+            place(logoHotspot, Mock.CONTENT_CX - Mock.LOGO_W / 2, logoTop, Mock.LOGO_W, logoH, 0);
+
+            double linksWidth = Mock.LINK_GAP * (links.length - 1);
+            for (LinkPill link : links) {
+                linksWidth += label(link.text, linkFont, 0.27).width + 2 * Mock.LINK_PAD;
+            }
+            double linkX = Mock.CONTENT_CX - linksWidth / 2;
+            for (int i = 0; i < links.length; i++) {
+                double linkWidth = label(links[i].text, linkFont, 0.27).width + 2 * Mock.LINK_PAD;
+                linkBoxes[i].setRect(linkX, linksTop, linkWidth, Mock.LINK_H);
+                place(links[i], linkX, linksTop, linkWidth, Mock.LINK_H, 0);
+                linkX += linkWidth + Mock.LINK_GAP;
+            }
+
+            place(playButton, Mock.BAR_X, Mock.PLAY_Y, Mock.PLAY_W, Mock.PLAY_H, 0);
+            for (PageSpot spot : spots) {
+                place(spot, spot.box.x, spot.box.y, spot.box.width, spot.box.height, 0);
+            }
+        }
+
+        /** Breaks the tagline the way the browser does in the mockup: greedy, at spaces, into
+         *  {@link Mock#TAGLINE_W} - the bold lead-in and the rest are measured each in their own weight. */
+        private List<List<Run>> wrapTagline() {
+            List<String> words = new ArrayList<>();
+            List<Boolean> strong = new ArrayList<>();
+            for (String word : TAGLINE_LEAD.split(" ")) {
+                words.add(word);
+                strong.add(Boolean.TRUE);
+            }
+            for (String word : TAGLINE_REST.split(" ")) {
+                words.add(word);
+                strong.add(Boolean.FALSE);
+            }
+
+            List<List<Run>> lines = new ArrayList<>();
+            List<Run> line = new ArrayList<>();
+            StringBuilder run = new StringBuilder();
+            boolean runStrong = true;
+            double lineWidth = 0;
+            for (int i = 0; i < words.size(); i++) {
+                boolean wordStrong = strong.get(i);
+                Font font = wordStrong ? taglineLeadFont : taglineFont;
+                double wordWidth = label(words.get(i), font, 0).width;
+                double spaceWidth = label(" ", font, 0).width;
+                boolean lineEmpty = lineWidth == 0;
+                if (!lineEmpty && lineWidth + spaceWidth + wordWidth > Mock.TAGLINE_W) {
+                    line.add(taglineRun(run, runStrong));
+                    lines.add(line);
+                    line = new ArrayList<>();
+                    lineWidth = 0;
+                    lineEmpty = true;
+                } else if (!lineEmpty && wordStrong != runStrong) {
+                    line.add(taglineRun(run, runStrong));
+                }
+                runStrong = wordStrong;
+                if (!lineEmpty) {
+                    run.append(' ');
+                    lineWidth += spaceWidth;
+                }
+                run.append(words.get(i));
+                lineWidth += wordWidth;
+            }
+            line.add(taglineRun(run, runStrong));
+            lines.add(line);
+            return lines;
+        }
+
+        /** The pseudo as shown while it isn't being edited: .profile-name { font: 600 13.5px Rajdhani;
+         *  letter-spacing: .01em }, cut with an ellipsis if someone typed a novel in there. */
+        Label pseudoLabel() {
+            String pseudo = pseudoField.getText();
+            Label label = label(pseudo, nameFont, 0.135);
+            while (label.width > Mock.NAME_MAX && pseudo.length() > 1) {
+                pseudo = pseudo.substring(0, pseudo.length() - 1);
+                label = label(pseudo + "…", nameFont, 0.135);
+            }
+            return label;
+        }
+
+        private Run taglineRun(StringBuilder text, boolean strong) {
+            Label label = label(text.toString(), strong ? taglineLeadFont : taglineFont, 0);
+            text.setLength(0);
+            // .tagline { color: text-muted; font-weight: 500 } b { color: text; font-weight: 600 }
+            return new Run(label, strong ? INK : INK_DIM);
+        }
+
+        // ---- painting -----------------------------------------------------------------------------
+
+        /** Graphics for one of this card's direct children, set up so the child paints in the same
+         *  mockup coordinates as everything else (origin at the card's corner, 1 unit = 1 mockup px)
+         *  instead of having to convert to its own little rectangle. */
+        Graphics2D mockGraphics(Graphics g, JComponent child) {
+            Graphics2D g2 = (Graphics2D) g.create();
+            g2.translate(-child.getX(), -child.getY());
+            hints(g2);
+            g2.scale(s, s);
+            return g2;
+        }
+
+        /** Draws a sprite pixel for pixel. {@code g2} is in mockup coordinates like everywhere else; its
+         *  transform is set aside for the blit so the picture isn't resampled. */
+        void blit(Graphics2D g2, Sprite sprite, float opacity) {
+            if (sprite == null || opacity <= 0) {
+                return;
+            }
+            AffineTransform mock = g2.getTransform();
+            Composite composite = g2.getComposite();
+            g2.setTransform(new AffineTransform());
+            if (opacity < 1) {
+                g2.setComposite(AlphaComposite.SrcOver.derive(opacity));
+            }
+            g2.drawImage(
+                sprite.image,
+                (int) Math.round(mock.getTranslateX()) + sprite.x,
+                (int) Math.round(mock.getTranslateY()) + sprite.y,
+                null);
+            g2.setComposite(composite);
+            g2.setTransform(mock);
+        }
+
+        /** One animation frame. Only what actually moves gets repainted: each ember's own little
+         *  rectangle (paintImmediately rather than repaint, which would merge them all into one
+         *  window-sized dirty region), Jouer for its sheen, and the status dot while it pulses. That
+         *  keeps an idle launcher at a few percent of a core even without any graphics acceleration,
+         *  instead of redrawing 1100 x 643 pixels thirty times a second. */
+        private void tick() {
+            if (!isShowing() || ember == null) {
+                return;
+            }
+            frameTime = (System.nanoTime() - startNanos) / 1e9;
+            double[] at = new double[3];
+            for (int i = 0; i < embers.length; i++) {
+                Rectangle before = emberDirty[i];
+                Rectangle now = null;
+                if (emberAt(i, frameTime, at)) {
+                    // An ember behind a frosted panel is drawn from its bigger, blurred sprite.
+                    double reach = ember.getWidth() / layersDensity / 2 + 1;
+                    double softReach = emberSoftSize / layersDensity / 2 + 1;
+                    Rectangle2D.Double soft =
+                        new Rectangle2D.Double(at[0] - softReach, at[1] - softReach, 2 * softReach, 2 * softReach);
+                    for (Shape glass : glassShapes) {
+                        if (glass.intersects(soft)) {
+                            reach = softReach;
+                        }
+                    }
+                    now = area(at[0] - reach, at[1] - reach, 2 * reach, 2 * reach);
+                }
+                emberDirty[i] = now;
+                Rectangle dirty = before == null ? now : now == null ? before : before.union(now);
+                if (dirty != null) {
+                    paintImmediately(dirty);
+                }
+            }
+            playButton.animate();
+            if (statusDot == null) {
+                repaint(area(Mock.BAR_X - 20, Mock.STATUS_DOT_Y - 20, Mock.STATUS_DOT + 40, Mock.STATUS_DOT + 40));
+            }
+        }
+
+        /** The Swing-pixel rectangle that covers the mockup rectangle (x, y, w, h). */
+        private Rectangle area(double x, double y, double w, double h) {
+            int left = (int) Math.floor(x * s);
+            int top = (int) Math.floor(y * s);
+            return new Rectangle(left, top, (int) Math.ceil((x + w) * s) - left, (int) Math.ceil((y + h) * s) - top);
+        }
+
+        /** Where ember {@code i} is at {@code time}: fills {@code at} with {x, y, opacity} (mockup px),
+         *  or returns false if it isn't on screen yet (animation-delay). @keyframes rise:
+         *
+         *  <pre>
+         *  0%   { transform: translateY(0) translateX(0); opacity: 0 }      8% { opacity: .9 }
+         *  85%  { opacity: .5 }    100% { transform: translateY(-112vh) translateX(var(--drift)); opacity: 0 }
+         *  </pre> */
+        private boolean emberAt(int i, double time, double[] at) {
+            double[] e = embers[i];
+            double age = time - e[1];
+            if (age < 0) {
+                return false;
+            }
+            double p = age / e[2] % 1;
+            // left: N%; bottom: -6%; a 5px dot. The mockup's viewport is a little taller than its window,
+            // so its 112vh carries a dot from below the bottom edge to clear of the top one - as here.
+            at[0] = Mock.IN_X + e[0] * Mock.IN_W + 2.5 + e[3] * p;
+            at[1] = Mock.IN_Y + Mock.IN_H * 1.06 - 2.5 - Mock.H * 1.16 * p;
+            if (p < 0.08) {
+                at[2] = 0.9 * p / 0.08;
+            } else if (p < 0.85) {
+                at[2] = 0.9 - 0.4 * (p - 0.08) / 0.77;
+            } else {
+                at[2] = 0.5 * (1 - p) / 0.15;
+            }
+            return true;
+        }
+
+        /** Whether the area being repainted (g2's clip) reaches the mockup rectangle (x, y, w, h) - most
+         *  repaints are an ember's few pixels, no point laying out every label of the screen for those. */
+        private boolean dirty(Graphics2D g2, double x, double y, double w, double h) {
+            return g2.hitClip((int) Math.floor(x), (int) Math.floor(y), (int) Math.ceil(w) + 1, (int) Math.ceil(h) + 1);
+        }
+
+        @Override
+        protected void paintComponent(Graphics g) {
+            Graphics2D g2 = (Graphics2D) g.create();
+            hints(g2);
+            g2.scale(s, s);
+            ensureLayers(g2.getTransform().getScaleX());
+
+            boolean home = view == View.HOME;
+            blit(g2, backdrop, 1F);
+            if (motion) {
+                paintEmbers(g2, false);
+            }
+            if (home) {
+                paintLogo(g2);
+            }
+
+            blit(g2, sidebarGlass, 1F);
+            blit(g2, pillGlass, 1F);
+            if (home) {
+                for (int i = 0; i < linkGlass.length; i++) {
+                    // (the glow of a hovered pill - not in the mockup, a still has no hover - then the pill)
+                    blit(g2, linkGlow[i], viewFade * links[i].hover.value());
+                    blit(g2, linkGlass[i], viewFade);
+                }
+            } else {
+                for (Sprite glass : pageGlass) {
+                    blit(g2, glass, viewFade);
+                }
+            }
+            if (motion) {
+                paintEmbers(g2, true);
+            }
+
+            topBarZone.paint(g2, 1F);
+            sidebarZone.paint(g2, 1F);
+            (home ? taglineZone : pageZone).paint(g2, viewFade);
+            pageInkKept[view.ordinal()] = home ? null : pageZone.sprite;
+            bottomBarZone.paint(g2, 1F);
+            paintStatusDot(g2);
+            g2.dispose();
+        }
+
+        /** A rectangle of the card whose content - vector text, icons, hairlines - rarely changes:
+         *  painted once into a sprite and blitted from then on, so that the dozens of small repaints the
+         *  embers cause every second never have to rasterize a single glyph. refresh() throws the
+         *  sprites away. */
+        private final class Zone {
+
+            private final java.util.function.Consumer<Graphics2D> painter;
+            private double x;
+            private double y;
+            private double w;
+            private double h;
+            private Sprite sprite;
+
+            Zone(java.util.function.Consumer<Graphics2D> painter) {
+                this.painter = painter;
+            }
+
+            void bounds(double x, double y, double w, double h) {
+                this.x = x;
+                this.y = y;
+                this.w = w;
+                this.h = h;
+                sprite = null;
+            }
+
+            void paint(Graphics2D g2, float opacity) {
+                if (!dirty(g2, x, y, w, h)) {
+                    return;
+                }
+                if (sprite == null) {
+                    sprite = render(g2.getTransform().getScaleX(), x, y, w, h, painter);
+                }
+                blit(g2, sprite, opacity);
+            }
+        }
+
+        /** Runs {@code painter} - which draws in mockup coordinates, like everything here - into a new
+         *  sprite covering the mockup rectangle (x, y, w, h). */
+        Sprite render(double k, double x, double y, double w, double h,
+            java.util.function.Consumer<Graphics2D> painter) {
+            int left = (int) Math.floor(x * k);
+            int top = (int) Math.floor(y * k);
+            int right = (int) Math.ceil((x + w) * k);
+            int bottom = (int) Math.ceil((y + h) * k);
+            BufferedImage scratch = new BufferedImage(right - left, bottom - top, BufferedImage.TYPE_INT_ARGB_PRE);
+            Graphics2D g = scratch.createGraphics();
+            hints(g);
+            g.translate(-left, -top);
+            g.scale(k, k);
+            painter.accept(g);
+            g.dispose();
+            return new Sprite(screenImage(scratch), left, top);
+        }
+
+        /** .window { border: 1px solid rgba(255,170,100,.14) } over the window's black background - on
+         *  top of the children too, like a real border. */
+        @Override
+        protected void paintChildren(Graphics g) {
+            super.paintChildren(g);
+            Graphics2D g2 = (Graphics2D) g.create();
+            hints(g2);
+            g2.scale(s, s);
+            // Skipped when the area being repainted (an ember's few pixels, most of the time) is clear of
+            // it - rounded corners included.
+            Rectangle clip = g2.getClipBounds();
+            if (clip == null || !rr(2, 2, Mock.W - 4, Mock.H - 5, Mock.RADIUS - 2).contains(clip)) {
+                double k = g2.getTransform()
+                    .getScaleX();
+                border(g2, snapBox(0, 0, Mock.W, Mock.H, k), Mock.RADIUS, hairline(k), new Color(36, 24, 14));
+            }
+            g2.dispose();
+        }
+
+        /** .embers: 26 dots rising from below the bottom edge to above the top one, fading in and out
+         *  (@keyframes rise). With {@code behindGlass} only the ones passing behind a frosted panel are
+         *  drawn, blurred and dimmed, clipped to that panel - the mockup's backdrop-filter does that to
+         *  them for free. */
+        private void paintEmbers(Graphics2D g2, boolean behindGlass) {
+            AffineTransform mock = g2.getTransform();
+            Composite composite = g2.getComposite();
+            double k = mock.getScaleX();
+            double reach = (behindGlass ? emberSoftSize : ember.getWidth()) / k / 2;
+            double[] at = new double[3];
+            for (int i = 0; i < embers.length; i++) {
+                // (2px of margin: placed between two pixels, a sprite bleeds onto one more of them)
+                if (!emberAt(i, frameTime, at)
+                    || !dirty(g2, at[0] - reach - 2, at[1] - reach - 2, 2 * reach + 4, 2 * reach + 4)) {
+                    continue;
+                }
+                if (!behindGlass) {
+                    g2.setTransform(new AffineTransform());
+                    drawEmber(g2, mock, ember, at[0], at[1], (float) at[2]);
+                    g2.setTransform(mock);
+                    continue;
+                }
+                Rectangle2D.Double around =
+                    new Rectangle2D.Double(at[0] - reach, at[1] - reach, 2 * reach, 2 * reach);
+                Rectangle2D.Double roomy =
+                    new Rectangle2D.Double(around.x - 2, around.y - 2, around.width + 4, around.height + 4);
+                for (int glass = 0; glass < glassShapes.length; glass++) {
+                    if (glassShapes[glass].intersects(around)) {
+                        float opacity = (float) at[2] * glassTransmission[glass];
+                        g2.setTransform(new AffineTransform());
+                        if (glassShapes[glass].contains(roomy)) {
+                            // Well inside the panel there is nothing to cut out: the sprite as it is.
+                            drawEmber(g2, mock, emberSoftSprite, at[0], at[1], opacity);
+                        } else {
+                            drawEmberBehind(g2, mock, glassMasks[glass], at[0], at[1], opacity);
+                        }
+                        g2.setTransform(mock);
+                    }
+                }
+            }
+            g2.setComposite(composite);
+        }
+
+        private void drawEmber(Graphics2D g2, AffineTransform mock, BufferedImage image, double x, double y,
+            float opacity) {
+            double k = mock.getScaleX();
+            g2.setComposite(AlphaComposite.SrcOver.derive(Math.max(0F, Math.min(1F, opacity))));
+            g2.drawImage(
+                image,
+                AffineTransform.getTranslateInstance(
+                    mock.getTranslateX() + x * k - image.getWidth() / 2.0,
+                    mock.getTranslateY() + y * k - image.getHeight() / 2.0),
+                null);
+        }
+
+        /** An ember seen through a frosted panel: its blurred self, cut out by the panel's mask. Worked
+         *  out pixel by pixel here rather than left to Java2D: g2.clip(shape) gives a jagged edge - and
+         *  one that depends on what else is being repainted, so a glass corner would flicker as an ember
+         *  passes behind it - and composing sprite and mask with AlphaComposite goes through Java2D's
+         *  slowest loops, which shows on a page: most of it is glass, most embers are behind some. */
+        private void drawEmberBehind(Graphics2D g2, AffineTransform mock, Mask mask, double x, double y,
+            float opacity) {
+            double k = mock.getScaleX();
+            int size = emberSoftSize;
+            int stride = size + 1;
+            double left = x * k - size / 2.0;
+            double top = y * k - size / 2.0;
+            int originX = (int) Math.floor(left);
+            int originY = (int) Math.floor(top);
+            // The part of the pixels the ember can reach that lies on the panel.
+            int x0 = Math.max(0, mask.x - originX);
+            int y0 = Math.max(0, mask.y - originY);
+            int x1 = Math.min(stride, mask.x + mask.w - originX);
+            int y1 = Math.min(stride, mask.y + mask.h - originY);
+            if (x0 >= x1 || y0 >= y1) {
+                return;
+            }
+            if (emberScratch == null || emberScratch.getWidth() != stride) {
+                emberScratch = new BufferedImage(stride, stride, BufferedImage.TYPE_INT_ARGB_PRE);
+                emberScratchPixels = Fx.pixels(emberScratch);
+            }
+            // The ember sits between pixels: each pixel gets a share of four of the sprite's own.
+            float fx = (float) (left - originX);
+            float fy = (float) (top - originY);
+            float strength = Math.max(0F, Math.min(1F, opacity)) / 255F;
+            float[] soft = emberSoft;
+            int red = EMBER_BRIGHT.getRed();
+            int green = EMBER_BRIGHT.getGreen();
+            int blue = EMBER_BRIGHT.getBlue();
+            for (int py = y0; py < y1; py++) {
+                int maskRow = (py + originY - mask.y) * mask.w + originX - mask.x;
+                for (int px = x0; px < x1; px++) {
+                    float here = px < size && py < size ? soft[py * size + px] : 0F;
+                    float leftOf = px > 0 && py < size ? soft[py * size + px - 1] : 0F;
+                    float above = px < size && py > 0 ? soft[(py - 1) * size + px] : 0F;
+                    float corner = px > 0 && py > 0 ? soft[(py - 1) * size + px - 1] : 0F;
+                    float sprite = (1 - fy) * ((1 - fx) * here + fx * leftOf) + fy * ((1 - fx) * above + fx * corner);
+                    float alpha = sprite * (mask.coverage[maskRow + px] & 0xFF) * strength;
+                    // (premultiplied, like the image they go into)
+                    emberScratchPixels[py * stride + px] = Math.round(255 * alpha) << 24
+                        | Math.round(red * alpha) << 16 | Math.round(green * alpha) << 8 | Math.round(blue * alpha);
+                }
+            }
+            int cornerX = (int) Math.round(mock.getTranslateX()) + originX;
+            int cornerY = (int) Math.round(mock.getTranslateY()) + originY;
+            g2.setComposite(AlphaComposite.SrcOver);
+            g2.drawImage(
+                emberScratch,
+                cornerX + x0,
+                cornerY + y0,
+                cornerX + x1,
+                cornerY + y1,
+                x0,
+                y0,
+                x1,
+                y1,
+                null);
+        }
+
+        /** {@code shape} (mockup coordinates) as a mask at {@code k} device pixels per mockup px. */
+        private Mask mask(Shape shape, double k) {
+            Rectangle2D bounds = shape.getBounds2D();
+            int x0 = (int) Math.floor(bounds.getMinX() * k);
+            int y0 = (int) Math.floor(bounds.getMinY() * k);
+            int w = (int) Math.ceil(bounds.getMaxX() * k) - x0;
+            int h = (int) Math.ceil(bounds.getMaxY() * k) - y0;
+            float[] coverage = silhouette(w, h, k, -x0, -y0, shape);
+            byte[] bytes = new byte[coverage.length];
+            for (int i = 0; i < bytes.length; i++) {
+                bytes[i] = (byte) Math.round(255 * coverage[i]);
+            }
+            return new Mask(x0, y0, w, h, bytes);
+        }
+
+        /** .logo-wrap, drop shadows included (they're baked into the sprite) - zoomed around its center
+         *  while the mouse is over it (see HoverLogo). */
+        private void paintLogo(Graphics2D g2) {
+            if (logoZoom == 1F) {
+                blit(g2, logo, viewFade);
+                return;
+            }
+            AffineTransform mock = g2.getTransform();
+            double k = mock.getScaleX();
+            double centerX = mock.getTranslateX() + Mock.CONTENT_CX * k;
+            double centerY = mock.getTranslateY() + (logoTop + logoH / 2) * k;
+            AffineTransform zoom = new AffineTransform();
+            zoom.translate(centerX, centerY);
+            zoom.scale(logoZoom, logoZoom);
+            zoom.translate(mock.getTranslateX() + logo.x - centerX, mock.getTranslateY() + logo.y - centerY);
+            Composite composite = g2.getComposite();
+            g2.setTransform(new AffineTransform());
+            g2.setComposite(AlphaComposite.SrcOver.derive(viewFade));
+            g2.drawImage(logo.image, zoom, null);
+            g2.setComposite(composite);
+            g2.setTransform(mock);
+        }
+
+        private void paintTopBar(Graphics2D g2) {
+            double k = g2.getTransform()
+                .getScaleX();
+
+            // .brand-mark: the flame, filled with its own bottom-left to top-right gradient
+            AffineTransform mock = iconSpace(g2, Mock.BRAND_X, Mock.BRAND_Y, Mock.BRAND_MARK);
+            g2.setPaint(
+                new LinearGradientPaint(
+                    6,
+                    20,
+                    18,
+                    2,
+                    new float[] {0F, 0.55F, 1F},
+                    new Color[] {EMBER_DEEP, EMBER, new Color(0xFF, 0xD1, 0x99)}));
+            g2.fill(Icons.FLAME);
+            g2.setTransform(mock);
+
+            // .brand-words { font: 800 12.5px Cinzel; letter-spacing: .08em } FURY / MC
+            double wordsX = Mock.BRAND_X + Mock.BRAND_MARK + Mock.BRAND_GAP;
+            draw(g2, label("FURY", brandFont, 1, kerningFury), wordsX, Mock.BRAND_BASELINE_1, INK);
+            draw(g2, label("MC", brandFont, 1, kerningMc), wordsX, Mock.BRAND_BASELINE_2, EMBER_BRIGHT);
+
+            // .avatar { 26px; background: radial-gradient(circle at 32% 28%, #ffb27a, ember 55%, ember-deep);
+            // border: 1px solid rgba(255,200,150,.5) } + the pseudo's initial in Cinzel. The pill behind it
+            // is one of the glass sprites.
+            Rectangle2D.Double avatar = snapBox(pillX + 7, Mock.PILL_Y + 7, 26, 26, k);
+            g2.setPaint(
+                new RadialGradientPaint(
+                    new Point2D.Double(avatar.x + 1 + 0.32 * 24, avatar.y + 1 + 0.28 * 24),
+                    23.77F,
+                    new float[] {0F, 0.55F, 1F},
+                    new Color[] {new Color(0xFF, 0xB2, 0x7A), EMBER, EMBER_DEEP}));
+            g2.fill(rr(avatar, 13));
+            border(g2, avatar, 13, hairline(k), new Color(255, 200, 150, 128));
+
+            String pseudo = pseudoField.getText()
+                .trim();
+            if (!pseudo.isEmpty()) {
+                String initial = pseudo.substring(0, pseudo.offsetByCodePoints(0, 1))
+                    .toUpperCase();
+                Font font = avatarFont.canDisplayUpTo(initial) < 0 ? avatarFont : new Font(Font.DIALOG, Font.BOLD, 11);
+                Label letter = label(initial, font, 0);
+                draw(g2, letter, pillX + 20 - letter.width / 2, Mock.PILL_Y + 23.5, new Color(0x2A, 0x0E, 0x09));
+            }
+
+            // .winctl .icon-btn { opacity: .68 } :hover { opacity: 1 } - the bell, and its
+            // .notif-dot::after { top: -2px; right: -2px; width: 6px; height: 6px; background: ember-bright;
+            // box-shadow: 0 0 6px 1px rgba(255,148,82,.9) }. Minimize and close paint themselves.
+            float opacity = bell.hovered ? 1F : 0.68F;
+            strokeIcon(g2, Icons.BELL, Mock.BELL_X, Mock.ICON_Y, Mock.ICON, 2, alpha(INK, opacity), true);
+            blit(g2, bellGlow, opacity);
+            g2.setColor(alpha(EMBER_BRIGHT, opacity));
+            g2.fill(rr(snapBox(Mock.BELL_X + Mock.ICON - 4, Mock.ICON_Y - 2, 6, 6, k), 3));
+        }
+
+        private void paintSidebar(Graphics2D g2) {
+            double k = g2.getTransform()
+                .getScaleX();
+            // .nav-item.active { background: rgba(255,90,43,.14); box-shadow: 0 0 0 1px
+            // rgba(255,146,66,.25) inset } and the glowing bar that sticks out to its left
+            // (::before { left: -18px; width: 3px; height: 20px; border-radius: 3px }) - on Accueil in the
+            // mockup, here on whichever screen is showing (navMarker slides from one slot to the next).
+            double y = Mock.NAV_Y[0] + navMarker * (Mock.NAV_Y[1] - Mock.NAV_Y[0]);
+            Rectangle2D.Double tile = snapBox(Mock.NAV_X, y, Mock.NAV, Mock.NAV, k);
+            g2.setColor(new Color(255, 90, 43, 36));
+            g2.fill(rr(tile, 11));
+            border(g2, tile, 11, hairline(k), new Color(255, 146, 66, 64));
+            Rectangle2D.Double bar = snapBox(Mock.NAV_X - 18, y + 9, 3, 20, k);
+            // (the glow was rendered around the bar's first position: move it by whole pixels)
+            int moved = (int) Math.round((bar.y - snapBox(Mock.NAV_X - 18, Mock.NAV_Y[0] + 9, 3, 20, k).y) * k);
+            blit(g2, new Sprite(navGlow.image, navGlow.x, navGlow.y + moved), 1F);
+            g2.setColor(EMBER_BRIGHT);
+            g2.fill(rr(bar, 1.5));
+        }
+
+        private void paintTagline(Graphics2D g2) {
+            double baseline = taglineTop + Mock.TAGLINE_BASELINE;
+            for (List<Run> line : taglineLines) {
+                double width = 0;
+                for (Run run : line) {
+                    width += run.label.width;
+                }
+                double x = Mock.CONTENT_CX - width / 2;
+                for (Run run : line) {
+                    draw(g2, run.label, x, baseline, run.color);
+                    x += run.label.width;
+                }
+                baseline += Mock.TAGLINE_LINE;
+            }
+        }
+
+        /** .status-dot { 8px; box-shadow: 0 0 8px 2px } - green/red reflect the real ServerStatusPinger
+         *  result, ember means "still checking" (or an update/launch step in progress) and is the only
+         *  one that pulses: online and offline are settled facts, shown steady like in the mockup. Drawn
+         *  live rather than as part of the bottom bar's zone, precisely because it can pulse. */
+        private void paintStatusDot(Graphics2D g2) {
+            if (!dirty(g2, Mock.BAR_X - 20, Mock.STATUS_DOT_Y - 20, Mock.STATUS_DOT + 40, Mock.STATUS_DOT + 40)) {
+                return;
+            }
+            int state = statusDot == null ? 0 : statusDot ? 1 : 2;
+            Color color = state == 0 ? EMBER_BRIGHT : state == 1 ? ONLINE_GREEN : OFFLINE_RED;
+            float pulse = 1F;
+            if (state == 0 && motion) {
+                pulse = (float) (0.675 + 0.325 * Math.cos(frameTime * 2 * Math.PI / 1.7));
+            }
+            double k = g2.getTransform()
+                .getScaleX();
+            blit(g2, dotGlow[state], pulse);
+            g2.setColor(alpha(color, pulse));
+            g2.fill(
+                rr(
+                    snapBox(Mock.BAR_X, Mock.STATUS_DOT_Y, Mock.STATUS_DOT, Mock.STATUS_DOT, k),
+                    Mock.STATUS_DOT / 2));
+        }
+
+        private void paintBottomBar(Graphics2D g2) {
+            double k = g2.getTransform()
+                .getScaleX();
+
+            // .status-text { font: 600 12px Rajdhani; letter-spacing: .16em } b { font-weight: 700 }
+            double x = Mock.BAR_X + Mock.STATUS_DOT + Mock.STATUS_GAP;
+            Label primary =
+                fitted(statusPrimary, statusPrimaryStrong ? statusStrongFont : statusFont, Mock.BAR_RIGHT - x);
+            draw(g2, primary, x, Mock.STATUS_BASELINE, statusPrimaryColor);
+            if (statusSecondary != null) {
+                x += primary.width + Mock.STATUS_GAP;
+                Label separator = label("•", statusSepFont, 0);
+                draw(g2, separator, x, Mock.STATUS_SEP_BASELINE, INK_FAINT);
+                x += separator.width + Mock.STATUS_GAP;
+                draw(g2, label(statusSecondary, statusFont, 1.92), x, Mock.STATUS_BASELINE, INK_DIM);
+            }
+
+            // .play-btn { box-shadow: 0 14px 30px -10px rgba(255,80,30,.35), 0 0 0 1px rgba(0,0,0,.4) } - the
+            // button itself is a child and paints over the middle of these.
+            Rectangle2D.Double play = snapBox(Mock.BAR_X, Mock.PLAY_Y, Mock.PLAY_W, Mock.PLAY_H, k);
+            double line = hairline(k);
+            Rectangle2D.Double ring =
+                new Rectangle2D.Double(play.x - line, play.y - line, play.width + 2 * line, play.height + 2 * line);
+            border(g2, ring, Mock.PLAY_RADIUS + line, line, new Color(0, 0, 0, 102));
+            blit(g2, playGlow, 1F);
+
+            // .version-row { font-size: 11px; letter-spacing: .04em } - the real launcher version, and the
+            // real deployed content version once a manifest has been fetched (see rememberManifest).
+            x = Mock.BAR_X;
+            x = versionRun(g2, "Launcher ", false, x);
+            x = versionRun(g2, "v" + LAUNCHER_VERSION, true, x);
+            String build = contentVersion;
+            if (build != null) {
+                x = versionRun(g2, " · build ", false, x);
+                versionRun(g2, "v" + build, true, x);
+            }
+        }
+
+        private double versionRun(Graphics2D g2, String text, boolean strong, double x) {
+            Label run = label(text, strong ? versionStrongFont : versionFont, 0.44);
+            draw(g2, run, x, Mock.VERSION_BASELINE, strong ? INK_DIM : INK_FAINT);
+            return x + run.width;
+        }
+
+        /** The status row normally holds "SERVEUR EN LIGNE • N JOUEURS", but it doubles as the slot for
+         *  update/launch/error messages (see refreshStatusRow) and those can be long: tighten the
+         *  letter-spacing first, then cut with an ellipsis, rather than run into the logo. */
+        private Label fitted(String text, Font font, double maxWidth) {
+            Label label = label(text, font, 1.92);
+            if (label.width <= maxWidth) {
+                return label;
+            }
+            label = label(text, font, 0.6);
+            String cut = text;
+            while (label.width > maxWidth && cut.length() > 1) {
+                cut = cut.substring(0, cut.length() - 1);
+                label = label(cut.trim() + "…", font, 0.6);
+            }
+            return label;
+        }
+
+        // ---- pre-rendered layers ------------------------------------------------------------------
+
+        private BufferedImage newImage(int w, int h, boolean translucent) {
+            GraphicsConfiguration gc = getGraphicsConfiguration();
+            if (gc != null) {
+                return gc.createCompatibleImage(w, h, translucent ? Transparency.TRANSLUCENT : Transparency.OPAQUE);
+            }
+            return new BufferedImage(w, h, translucent ? BufferedImage.TYPE_INT_ARGB_PRE : BufferedImage.TYPE_INT_RGB);
+        }
+
+        /** A scratch image copied into one in the screen's own pixel format - the kind Java2D blits
+         *  fastest (and keeps on the graphics card where it can), which matters for pictures drawn 30
+         *  times a second. */
+        private BufferedImage screenImage(BufferedImage scratch) {
+            BufferedImage image =
+                newImage(scratch.getWidth(), scratch.getHeight(), scratch.getTransparency() != Transparency.OPAQUE);
+            Graphics2D g = image.createGraphics();
+            g.setComposite(AlphaComposite.Src);
+            g.drawImage(scratch, 0, 0, null);
+            g.dispose();
+            return image;
+        }
+
+        /** (Re)builds whatever is out of date. {@code k} is device pixels per mockup pixel: the window
+         *  scale times the screen's own scaling (125%, 150%...), so the layers are always rendered at the
+         *  resolution they'll be shown at - moving the window to a screen with another scaling rebuilds
+         *  them. */
+        private void ensureLayers(double k) {
+            int w = (int) Math.ceil(Mock.W * k - 1e-6);
+            int h = (int) Math.ceil(Mock.H * k - 1e-6);
+            if (backgroundSource == null) {
+                loadArtwork();
+                doLayout();
+            }
+            String layout = w + "x" + h + "/" + logoTop + "/" + logoH + "/" + linkBoxes[0] + linkBoxes[2];
+            double line = hairline(k);
+            Rectangle2D.Double sidebar = snapBox(Mock.SIDEBAR_X, Mock.SIDEBAR_Y, Mock.SIDEBAR_W, Mock.SIDEBAR_H, k);
+            if (backdrop == null || Math.abs(k - layersDensity) > 1e-6 || !layout.equals(layersLayout)) {
+                layersDensity = k;
+                layersLayout = layout;
+                backdrop = new Sprite(buildBackdrop(w, h, k), 0, 0);
+                logo = buildLogo(k);
+
+                // .sidebar { background: linear-gradient(180deg, rgba(10,5,4,.55), rgba(8,4,3,.72));
+                //            border-right: 1px solid rgba(255,170,100,.10); backdrop-filter: blur(6px) }
+                sidebarGlass = buildGlass(k, backdrop.image, 0, 0, sidebar, 6, g -> {
+                    g.setPaint(
+                        cssGradient(
+                            sidebar,
+                            180,
+                            new float[] {0F, 1F},
+                            new Color[] {new Color(10, 5, 4, 140), new Color(8, 4, 3, 184)}));
+                    g.fill(sidebar);
+                    g.setColor(new Color(255, 170, 100, 26));
+                    g.fill(new Rectangle2D.Double(sidebar.getMaxX() - line, sidebar.y, line, sidebar.height));
+                });
+                sidebarMask = mask(sidebar, k);
+
+                // The link pills blur what is behind them - which includes the logo's drop shadow, so
+                // their backdrop is the background with the logo already on it.
+                Rectangle2D row = linkBoxes[0].createUnion(linkBoxes[2]);
+                int rowX = (int) Math.floor(row.getMinX() * k) - 2;
+                int rowY = (int) Math.floor(row.getMinY() * k) - 2;
+                BufferedImage behindLinks = new BufferedImage(
+                    (int) Math.ceil(row.getMaxX() * k) + 2 - rowX,
+                    (int) Math.ceil(row.getMaxY() * k) + 2 - rowY,
+                    BufferedImage.TYPE_INT_RGB);
+                Graphics2D g = behindLinks.createGraphics();
+                g.drawImage(backdrop.image, -rowX, -rowY, null);
+                g.drawImage(logo.image, logo.x - rowX, logo.y - rowY, null);
+                g.dispose();
+                for (int i = 0; i < links.length; i++) {
+                    // .link-btn { background: rgba(255,255,255,.05); border: 1px solid rgba(255,255,255,.10);
+                    //             border-radius: 9px; backdrop-filter: blur(8px) }
+                    // .link-btn.accent { background: linear-gradient(135deg, rgba(255,90,43,.28),
+                    //             rgba(126,24,15,.28)); border: 1px solid rgba(255,148,82,.35) }
+                    Rectangle2D.Double box = linkBox(i, k);
+                    boolean accent = links[i].accent;
+                    Shape pill = rr(box, Mock.LINK_RADIUS);
+                    linkGlass[i] = buildGlass(k, behindLinks, rowX, rowY, pill, 8, g2 -> {
+                        g2.setPaint(
+                            accent
+                                ? cssGradient(
+                                    box,
+                                    135,
+                                    new float[] {0F, 1F},
+                                    new Color[] {new Color(255, 90, 43, 71), new Color(126, 24, 15, 71)})
+                                : new Color(255, 255, 255, 13));
+                        g2.fill(pill);
+                        border(
+                            g2,
+                            box,
+                            Mock.LINK_RADIUS,
+                            line,
+                            accent ? new Color(255, 148, 82, 89) : new Color(255, 255, 255, 26));
+                    });
+                    // What a hovered pill lights up around itself (see LinkPill): an ember halo for
+                    // Boutique, a fainter pale one for the other two.
+                    Color halo = accent ? new Color(255, 96, 40, 150) : new Color(255, 214, 190, 56);
+                    linkGlow[i] = buildShadow(k, pill, 8, halo);
+                    linkMasks[i] = mask(pill, k);
+                }
+
+                // .nav-item.active::before { box-shadow: 0 0 10px 1px rgba(255,148,82,.8) }
+                Rectangle2D.Double bar = snapBox(Mock.NAV_X - 18, Mock.NAV_Y[0] + 9, 3, 20, k);
+                navGlow = buildShadow(
+                    k,
+                    rr(bar.x - 1, bar.y - 1, bar.width + 2, bar.height + 2, 2.5),
+                    5,
+                    new Color(255, 148, 82, 204));
+                // .play-btn { box-shadow: 0 14px 30px -10px rgba(255,80,30,.35) }: the button's box pulled
+                // in by 10px, dropped by 14px, blurred
+                playGlow = buildShadow(
+                    k,
+                    new Rectangle2D.Double(
+                        Mock.BAR_X + 10,
+                        Mock.PLAY_Y + 10 + 14,
+                        Mock.PLAY_W - 20,
+                        Mock.PLAY_H - 20),
+                    15,
+                    new Color(255, 80, 30, 89));
+                // .notif-dot::after { top: -2px; right: -2px; 6px; box-shadow: 0 0 6px 1px rgba(255,148,82,.9) }
+                bellGlow = buildShadow(
+                    k,
+                    new Ellipse2D.Double(Mock.BELL_X + Mock.ICON - 5, Mock.ICON_Y - 3, 8, 8),
+                    3,
+                    new Color(255, 148, 82, 230));
+                // .status-dot { box-shadow: 0 0 8px 2px rgba(73,209,124,.7) } - and its ember/red siblings
+                Color[] dotColors = {EMBER_BRIGHT, ONLINE_GREEN, OFFLINE_RED};
+                for (int i = 0; i < dotGlow.length; i++) {
+                    dotGlow[i] = buildShadow(
+                        k,
+                        new Ellipse2D.Double(Mock.BAR_X - 2, Mock.STATUS_DOT_Y - 2, 12, 12),
+                        4,
+                        alpha(dotColors[i], 0.7));
+                }
+                float[] dot = emberCoverage(k, 0, 0);
+                int dotSize = (int) Math.round(Math.sqrt(dot.length));
+                ember = tinted(dot, dotSize, dotSize, EMBER_BRIGHT);
+                // (through glass an ember is faint, and what it draws is bigger: its sprite stops where
+                // the blur's tail drops under what a screen can show - 1.6 sigma further out, not 3)
+                emberSoft = emberCoverage(k, 8, 1.6);
+                emberSoftSize = (int) Math.round(Math.sqrt(emberSoft.length));
+                emberSoftSprite = tinted(emberSoft, emberSoftSize, emberSoftSize, EMBER_BRIGHT);
+                pillGlassLayout = null;
+                glassLayout = null;
+                // (made now rather than when a page first asks for it: this runs behind the loading
+                // card, a click on the nav rail should not have to wait for it)
+                frost = frosted(k);
+                pageGlassKept.clear();
+                for (Zone zone : zones) {
+                    zone.sprite = null;
+                }
+                pageZone.sprite = null;
+                java.util.Arrays.fill(pageInkKept, null);
+            }
+
+            String pillLayout = pillX + "/" + pillW;
+            if (!pillLayout.equals(pillGlassLayout)) {
+                pillGlassLayout = pillLayout;
+                // .profile-pill { background: rgba(17,9,8,.60); border: 1px solid rgba(255,146,66,.16);
+                //                 border-radius: 999px; backdrop-filter: blur(10px) }
+                Rectangle2D.Double box = snapBox(pillX, Mock.PILL_Y, pillW, Mock.PILL_H, k);
+                Shape pill = rr(box, Mock.PILL_H / 2);
+                pillShape = pill;
+                pillGlass = buildGlass(k, backdrop.image, 0, 0, pill, 10, g -> {
+                    g.setColor(new Color(17, 9, 8, 153));
+                    g.fill(pill);
+                    border(g, box, Mock.PILL_H / 2, line, new Color(255, 146, 66, 41));
+                });
+                pillMask = mask(pill, k);
+            }
+
+            // The frosted panels of the screen being shown: the rail and the profile pill always, then
+            // either the home column's three link pills or the cards of the current page.
+            String panels = pillLayout + "/" + pageCardsKey;
+            if (!panels.equals(glassLayout)) {
+                glassLayout = panels;
+                List<Shape> shapes = new ArrayList<>();
+                List<Mask> masks = new ArrayList<>();
+                shapes.add(sidebar);
+                masks.add(sidebarMask);
+                shapes.add(pillShape);
+                masks.add(pillMask);
+                // An ember behind a panel is dimmed by that panel's tint: a lot by the dark sidebar, pill
+                // and cards, hardly at all by the near-clear link pills.
+                float[] transmission = new float[2 + Math.max(links.length, pageCards.size())];
+                transmission[0] = 0.36F;
+                transmission[1] = 0.4F;
+                pageGlass.clear();
+                if (view == View.HOME) {
+                    for (int i = 0; i < links.length; i++) {
+                        transmission[shapes.size()] = links[i].accent ? 0.72F : 0.95F;
+                        shapes.add(rr(linkBox(i, k), Mock.LINK_RADIUS));
+                        masks.add(linkMasks[i]);
+                    }
+                } else {
+                    Panels kept = pageGlassKept.get(pageCardsKey);
+                    if (kept == null) {
+                        if (pageGlassKept.size() >= 8) {
+                            pageGlassKept.clear();
+                        }
+                        kept = buildPageGlass(k);
+                        pageGlassKept.put(pageCardsKey, kept);
+                    }
+                    pageGlass.addAll(kept.glass);
+                    masks.addAll(kept.masks);
+                    for (RoundRectangle2D.Double card : pageCards) {
+                        transmission[shapes.size()] = 0.34F;
+                        shapes.add(rr(snapBox(card.x, card.y, card.width, card.height, k), card.arcwidth / 2));
+                    }
+                }
+                glassShapes = shapes.toArray(new Shape[0]);
+                glassTransmission = transmission;
+                glassMasks = masks.toArray(new Mask[0]);
+            }
+        }
+
+        /** The glass of the current page's cards - the mockup's own panel recipe (.profile-pill: dark
+         *  tint, ember hairline, backdrop-filter: blur(10px)), a touch darker: these hold paragraphs,
+         *  and sit on the bright side of the artwork. Unlike the main screen's panels, which each blur
+         *  their own piece of backdrop exactly as the browser does, the cards share one blurred copy of
+         *  the whole backdrop (see frosted): there can be seven of them, and a page has to come up at
+         *  once. */
+        private Panels buildPageGlass(double k) {
+            BufferedImage behind = frost;
+            double line = hairline(k);
+            Rectangle2D.Double whole = new Rectangle2D.Double(0, 0, behind.getWidth() / k, behind.getHeight() / k);
+            Panels panels = new Panels();
+            for (RoundRectangle2D.Double card : pageCards) {
+                Rectangle2D.Double box = snapBox(card.x, card.y, card.width, card.height, k);
+                double radius = card.arcwidth / 2;
+                Shape shape = rr(box, radius);
+                panels.glass.add(render(k, box.x, box.y, box.width, box.height, g -> {
+                    g.setPaint(new TexturePaint(behind, whole));
+                    g.fill(shape);
+                    g.setColor(new Color(17, 9, 8, 168));
+                    g.fill(shape);
+                    border(g, box, radius, line, new Color(255, 146, 66, 41));
+                }));
+                panels.masks.add(mask(shape, k));
+            }
+            return panels;
+        }
+
+        /** The whole backdrop, blurred by 10 mockup px. Worked out on a much smaller copy and scaled
+         *  back up: at that radius the result is the same to the eye, for a fraction of the work. */
+        private BufferedImage frosted(double k) {
+            int w = backdrop.image.getWidth();
+            int h = backdrop.image.getHeight();
+            int factor = Math.max(1, (int) Math.round(10 * k / 3.5));
+            int smallW = Math.max(1, w / factor);
+            int smallH = Math.max(1, h / factor);
+            Sprite blurred = buildGlass(
+                1,
+                Fx.resize(backdrop.image, smallW, smallH),
+                0,
+                0,
+                new Rectangle2D.Double(0, 0, smallW, smallH),
+                10 * k * smallW / w,
+                g -> { });
+            BufferedImage out = new BufferedImage(w, h, BufferedImage.TYPE_INT_RGB);
+            Graphics2D g = out.createGraphics();
+            g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+            g.drawImage(blurred.image, 0, 0, w, h, null);
+            g.dispose();
+            return out;
+        }
+
+        private Rectangle2D.Double linkBox(int slot, double k) {
+            Rectangle2D.Double box = linkBoxes[slot];
+            return snapBox(box.x, box.y, box.width, box.height, k);
+        }
+
+        /** .bg + .vignette, i.e. everything under the embers:
+         *
+         *  <pre>
+         *  .bg { background: linear-gradient(100deg, rgba(6,3,2,.94) 0%, rgba(6,3,2,.82) 24%,
+         *                      rgba(8,4,3,.38) 48%, rgba(10,5,4,.22) 100%), url(background) center 35% / cover;
+         *        filter: saturate(1.05) }
+         *  .bg::after { background: radial-gradient(ellipse 70% 60% at 78% 85%, rgba(255,90,43,.16), transparent 70%) }
+         *  .vignette { box-shadow: inset 0 0 160px 40px rgba(0,0,0,.55) }
+         *  </pre>
+         *
+         *  This dark veil is the single biggest thing the previous render was missing - the artwork was
+         *  shown at full brightness. */
+        private BufferedImage buildBackdrop(int w, int h, double k) {
+            BufferedImage scratch = new BufferedImage(w, h, BufferedImage.TYPE_INT_RGB);
+            Graphics2D g = scratch.createGraphics();
+            hints(g);
+            g.scale(k, k);
+            // Everything is clipped to the inside of the window's border, the border itself stays black.
+            Rectangle2D.Double window = snapBox(0, 0, Mock.W, Mock.H, k);
+            double line = hairline(k);
+            Rectangle2D.Double box = new Rectangle2D.Double(
+                window.x + line,
+                window.y + line,
+                window.width - 2 * line,
+                window.height - 2 * line);
+            g.clip(box);
+
+            // background-size: cover; background-position: center 35%
+            double imageW = backgroundSource.getWidth(null);
+            double imageH = backgroundSource.getHeight(null);
+            double cover = Math.max(box.width / imageW, box.height / imageH);
+            double drawW = imageW * cover;
+            double drawH = imageH * cover;
+            double drawX = box.x + (box.width - drawW) * 0.5;
+            double drawY = box.y + (box.height - drawH) * 0.35;
+            BufferedImage picture = Fx.halveToward(backgroundSource, drawW * k, drawH * k);
+            AffineTransform placement = AffineTransform.getTranslateInstance(drawX, drawY);
+            placement.scale(drawW / picture.getWidth(), drawH / picture.getHeight());
+            g.drawImage(picture, placement, null);
+
+            g.setPaint(
+                cssGradient(
+                    box,
+                    100,
+                    new float[] {0F, 0.24F, 0.48F, 1F},
+                    new Color[] {new Color(6, 3, 2, 240), new Color(6, 3, 2, 209), new Color(8, 4, 3, 97),
+                        new Color(10, 5, 4, 56)}));
+            g.fill(box);
+
+            AffineTransform ellipse = new AffineTransform();
+            ellipse.translate(box.x + 0.78 * box.width, box.y + 0.85 * box.height);
+            ellipse.scale(0.70 * box.width, 0.60 * box.height);
+            g.setPaint(
+                new RadialGradientPaint(
+                    new Point2D.Double(0, 0),
+                    1F,
+                    new Point2D.Double(0, 0),
+                    new float[] {0F, 0.7F, 1F},
+                    new Color[] {new Color(255, 90, 43, 41), new Color(255, 90, 43, 0), new Color(255, 90, 43, 0)},
+                    RadialGradientPaint.CycleMethod.NO_CYCLE,
+                    RadialGradientPaint.ColorSpaceType.SRGB,
+                    ellipse));
+            g.fill(box);
+            g.dispose();
+
+            int[] pixels = Fx.pixels(scratch);
+            // The vignette is the shadow of everything outside the box pulled in by 40px, blurred by
+            // 160px (sigma 80): along each axis that's one minus a gaussian's coverage of the box.
+            double[] coverX = new double[w];
+            double[] coverY = new double[h];
+            for (int x = 0; x < w; x++) {
+                coverX[x] = Fx.coverage((x + 0.5) / k, box.x + 40, box.getMaxX() - 40, 80);
+            }
+            for (int y = 0; y < h; y++) {
+                coverY[y] = Fx.coverage((y + 0.5) / k, box.y + 40, box.getMaxY() - 40, 80);
+            }
+            for (int y = 0; y < h; y++) {
+                for (int x = 0; x < w; x++) {
+                    int rgb = pixels[y * w + x];
+                    double red = (rgb >> 16) & 0xFF;
+                    double green = (rgb >> 8) & 0xFF;
+                    double blue = rgb & 0xFF;
+                    // filter: saturate(1.05), i.e. the feColorMatrix "saturate" matrix for s = 1.05
+                    double r = 1.03935 * red - 0.03575 * green - 0.0036 * blue;
+                    double gr = -0.01065 * red + 1.01425 * green - 0.0036 * blue;
+                    double b = -0.01065 * red - 0.03575 * green + 1.0464 * blue;
+                    double light = 1 - 0.55 * (1 - coverX[x] * coverY[y]);
+                    pixels[y * w + x] = channel(r * light) << 16 | channel(gr * light) << 8 | channel(b * light);
+                }
+            }
+            return screenImage(scratch);
+        }
+
+        private int channel(double value) {
+            return value <= 0 ? 0 : value >= 255 ? 255 : (int) Math.round(value);
+        }
+
+        /** .logo-wrap { filter: drop-shadow(0 18px 34px rgba(0,0,0,.65)) drop-shadow(0 0 40px rgba(255,90,43,.25)) } -
+         *  the logo, the black shadow of its silhouette under it, and an ember glow of both under that
+         *  (the second drop-shadow applies to the result of the first). */
+        private Sprite buildLogo(double k) {
+            // Like any <img>, it fills its box snapped to whole device pixels.
+            Rectangle2D.Double box = snapBox(Mock.CONTENT_CX - Mock.LOGO_W / 2, logoTop, Mock.LOGO_W, logoH, k);
+            int logoW = (int) Math.round(box.width * k);
+            int logoHeight = (int) Math.round(box.height * k);
+            int[] art = Fx.pixels(Fx.resize(logoSource, logoW, logoHeight)); // ARGB, premultiplied
+
+            double sigma1 = 17 * k;
+            double sigma2 = 20 * k;
+            int drop = (int) Math.round(18 * k);
+            int pad = (int) Math.ceil(3 * sigma1 + 3 * sigma2) + drop + 2;
+            int w = logoW + 2 * pad;
+            int h = logoHeight + 2 * pad;
+
+            float[] silhouette = new float[w * h];
+            float[] shadow = new float[w * h];
+            for (int y = 0; y < logoHeight; y++) {
+                for (int x = 0; x < logoW; x++) {
+                    float a = (art[y * logoW + x] >>> 24) / 255F;
+                    silhouette[(y + pad) * w + x + pad] = a;
+                    shadow[(y + pad + drop) * w + x + pad] = a;
+                }
+            }
+            Fx.blur(shadow, w, h, sigma1);
+            float[] glow = new float[w * h];
+            for (int i = 0; i < glow.length; i++) {
+                shadow[i] *= 0.65F;
+                glow[i] = silhouette[i] + (1 - silhouette[i]) * shadow[i];
+            }
+            Fx.blur(glow, w, h, sigma2);
+
+            BufferedImage scratch = new BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB_PRE);
+            int[] pixels = Fx.pixels(scratch);
+            for (int y = 0; y < h; y++) {
+                for (int x = 0; x < w; x++) {
+                    int i = y * w + x;
+                    // Premultiplied "over", twice: the black shadow over the ember glow (255, 90, 43), then
+                    // the artwork over both.
+                    float glowA = (1 - shadow[i]) * glow[i] * 0.25F;
+                    float a = silhouette[i];
+                    int argb = a > 0 ? art[(y - pad) * logoW + x - pad] : 0;
+                    float under = 1 - a;
+                    pixels[i] = channel(255 * (a + under * (shadow[i] + glowA))) << 24
+                        | channel(((argb >> 16) & 0xFF) + under * glowA * 255) << 16
+                        | channel(((argb >> 8) & 0xFF) + under * glowA * 90) << 8
+                        | channel((argb & 0xFF) + under * glowA * 43);
+                }
+            }
+            return new Sprite(
+                screenImage(scratch),
+                (int) Math.round(box.x * k) - pad,
+                (int) Math.round(box.y * k) - pad);
+        }
+
+        /** A frosted panel (CSS backdrop-filter: blur): the part of {@code behind} under {@code shape},
+         *  blurred - edges mirrored, like the browser does, so nothing from outside the panel bleeds in -
+         *  then tinted and bordered by {@code finish}, which paints in mockup coordinates.
+         *  {@code behind}'s own top-left corner is at device pixel (behindX, behindY) of the card. */
+        private Sprite buildGlass(double k, BufferedImage behind, int behindX, int behindY, Shape shape, double blur,
+            java.util.function.Consumer<Graphics2D> finish) {
+            Rectangle2D bounds = shape.getBounds2D();
+            int x0 = Math.max((int) Math.floor(bounds.getMinX() * k), behindX);
+            int y0 = Math.max((int) Math.floor(bounds.getMinY() * k), behindY);
+            int x1 = Math.min((int) Math.ceil(bounds.getMaxX() * k), behindX + behind.getWidth());
+            int y1 = Math.min((int) Math.ceil(bounds.getMaxY() * k), behindY + behind.getHeight());
+            int w = x1 - x0;
+            int h = y1 - y0;
+            if (w <= 0 || h <= 0) {
+                return null;
+            }
+            int[] source = behind.getRGB(x0 - behindX, y0 - behindY, w, h, null, 0, w);
+            double sigma = blur * k;
+            int pad = (int) Math.ceil(3 * sigma);
+            int paddedW = w + 2 * pad;
+            int paddedH = h + 2 * pad;
+            float[][] planes = new float[3][paddedW * paddedH];
+            for (int y = 0; y < paddedH; y++) {
+                int sy = mirrored(y - pad, h);
+                for (int x = 0; x < paddedW; x++) {
+                    int rgb = source[sy * w + mirrored(x - pad, w)];
+                    int i = y * paddedW + x;
+                    planes[0][i] = (rgb >> 16) & 0xFF;
+                    planes[1][i] = (rgb >> 8) & 0xFF;
+                    planes[2][i] = rgb & 0xFF;
+                }
+            }
+            for (float[] plane : planes) {
+                Fx.blur(plane, paddedW, paddedH, sigma);
+            }
+            for (int y = 0; y < h; y++) {
+                for (int x = 0; x < w; x++) {
+                    int i = (y + pad) * paddedW + x + pad;
+                    source[y * w + x] =
+                        0xFF000000 | channel(planes[0][i]) << 16 | channel(planes[1][i]) << 8 | channel(planes[2][i]);
+                }
+            }
+            BufferedImage blurred = new BufferedImage(w, h, BufferedImage.TYPE_INT_RGB);
+            blurred.setRGB(0, 0, w, h, source, 0, w);
+
+            BufferedImage image = newImage(w, h, true);
+            Graphics2D g = image.createGraphics();
+            hints(g);
+            g.translate(-x0, -y0);
+            g.setPaint(new TexturePaint(blurred, new Rectangle(x0, y0, w, h)));
+            g.fill(
+                AffineTransform.getScaleInstance(k, k)
+                    .createTransformedShape(shape));
+            g.scale(k, k);
+            finish.accept(g);
+            g.dispose();
+            return new Sprite(image, x0, y0);
+        }
+
+        private int mirrored(int i, int n) {
+            while (i < 0 || i >= n) {
+                i = i < 0 ? -i - 1 : 2 * n - 1 - i;
+            }
+            return i;
+        }
+
+        /** A CSS box-shadow: {@code shape}'s silhouette (already grown/moved by the shadow's spread and
+         *  offset), blurred by {@code sigma} = half the CSS blur radius, in {@code color}. */
+        private Sprite buildShadow(double k, Shape shape, double sigma, Color color) {
+            Rectangle2D bounds = shape.getBounds2D();
+            double reach = 3 * sigma + 1;
+            int x0 = (int) Math.floor((bounds.getMinX() - reach) * k);
+            int y0 = (int) Math.floor((bounds.getMinY() - reach) * k);
+            int w = (int) Math.ceil((bounds.getMaxX() + reach) * k) - x0;
+            int h = (int) Math.ceil((bounds.getMaxY() + reach) * k) - y0;
+            float[] coverage = silhouette(w, h, k, -x0, -y0, shape);
+            Fx.blur(coverage, w, h, sigma * k);
+            return new Sprite(tinted(coverage, w, h, color), x0, y0);
+        }
+
+        /** {@code shape} (mockup coordinates) rasterized as a 0..1 coverage map. */
+        private float[] silhouette(int w, int h, double k, double offsetX, double offsetY, Shape shape) {
+            BufferedImage mask = new BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB);
+            Graphics2D g = mask.createGraphics();
+            hints(g);
+            g.translate(offsetX, offsetY);
+            g.scale(k, k);
+            g.setColor(Color.WHITE);
+            g.fill(shape);
+            g.dispose();
+            int[] pixels = Fx.pixels(mask);
+            float[] coverage = new float[w * h];
+            for (int i = 0; i < coverage.length; i++) {
+                coverage[i] = (pixels[i] >>> 24) / 255F;
+            }
+            return coverage;
+        }
+
+        private BufferedImage tinted(float[] coverage, int w, int h, Color color) {
+            int rgb = color.getRGB() & 0xFFFFFF;
+            BufferedImage scratch = new BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB);
+            int[] pixels = Fx.pixels(scratch);
+            for (int i = 0; i < pixels.length; i++) {
+                pixels[i] = channel(coverage[i] * color.getAlpha()) << 24 | rgb;
+            }
+            return screenImage(scratch);
+        }
+
+        /** .ember-dot { 5px; background: ember-bright; box-shadow: 0 0 8px 2px rgba(255,148,82,.9) } as
+         *  coverage (0..1), centered in a square - plus {@code extraBlur} for the copy shown through
+         *  frosted glass, the square then reaching {@code tail} times that blur's sigma further out. */
+        private float[] emberCoverage(double k, double extraBlur, double tail) {
+            int half = (int) Math.ceil((4.5 + 3 * 4 + tail * extraBlur + 1) * k);
+            int size = 2 * half + 1;
+            double center = size / 2.0;
+            float[] glow = silhouette(size, size, k, center, center, new Ellipse2D.Double(-4.5, -4.5, 9, 9));
+            Fx.blur(glow, size, size, 4 * k);
+            float[] dot = silhouette(size, size, k, center, center, new Ellipse2D.Double(-2.5, -2.5, 5, 5));
+            for (int i = 0; i < dot.length; i++) {
+                dot[i] = dot[i] + (1 - dot[i]) * 0.9F * glow[i];
+            }
+            Fx.blur(dot, size, size, extraBlur * k);
+            return dot;
+        }
+
+        // ---- pages --------------------------------------------------------------------------------
+
+        /** Switches the column right of the rail to another screen (see {@link View}): the home
+         *  column's own children step aside, the page gets laid out, and its content is refreshed if
+         *  what the launcher has is getting old. */
+        void show(View target) {
+            if (target == view) {
+                return;
+            }
+            view = target;
+            boolean home = view == View.HOME;
+            for (LinkPill link : links) {
+                link.setVisible(home);
+                // (a component hidden under the mouse isn't told the mouse has left it)
+                link.rest();
+            }
+            logoHotspot.setVisible(home);
+            if (!home) {
+                refreshPages(false);
+                if (view == View.DISCORD) {
+                    refreshDiscordStats();
+                }
+            }
+            layoutPage();
+            // The new screen fades in rather than popping up; the rail's marker slides to its icon.
+            viewFade = motion ? 0F : 1F;
+            viewClock.start();
+        }
+
+        /** What pages.json gives as the address behind link pill {@code slot} (Discord / Site Web /
+         *  Boutique), null if it doesn't - or hasn't been read. */
+        String linkUrl(int slot) {
+            PagesContent content = pagesContent;
+            if (content == null) {
+                return null;
+            }
+            return slot == 0 ? content.discordUrl : slot == 1 ? content.siteUrl : content.shopUrl;
+        }
+
+        /** A click on a link pill: its address opens in the player's browser. With no address to go to,
+         *  Discord and Boutique still lead somewhere - their own page of the launcher. */
+        void followLink(int slot) {
+            String url = linkUrl(slot);
+            if (url != null) {
+                openLink(url);
+            } else if (slot != 1) {
+                show(slot == 0 ? View.DISCORD : View.SHOP);
+            }
+        }
+
+        /** One step of the two little animations a change of screen sets off (see show). */
+        private void viewTick() {
+            viewFade = Math.min(1F, viewFade + 0.12F);
+            double target = view.ordinal();
+            double step = motion ? 0.24 * (target - navMarker) : target - navMarker;
+            navMarker = Math.abs(target - navMarker) < 0.02 ? target : navMarker + step;
+            if (viewFade >= 1F && navMarker == target) {
+                viewClock.stop();
+            }
+            sidebarZone.sprite = null;
+            repaint();
+        }
+
+        /** To call when what the pages show may have changed - pages.json read, a picture or Discord's
+         *  counters arrived: what was painted of them is forgotten, and the current one laid out again. */
+        void contentChanged() {
+            java.util.Arrays.fill(pageInkKept, null);
+            layoutPage();
+        }
+
+        /** Lays the current page out, from scratch. A page is three lists: its frosted cards, what gets
+         *  painted on them, and the spots that answer the mouse. */
+        private void layoutPage() {
+            for (PageSpot spot : spots) {
+                remove(spot);
+            }
+            spots.clear();
+            pageCards.clear();
+            pageInk.clear();
+            switch (view) {
+                case NEWS:
+                    layoutNews();
+                    break;
+                case SHOP:
+                    layoutShop();
+                    break;
+                case DISCORD:
+                    layoutDiscord();
+                    break;
+                default:
+            }
+            StringBuilder key = new StringBuilder(view.name());
+            for (RoundRectangle2D.Double card : pageCards) {
+                key.append('/')
+                    .append(card.getBounds2D());
+            }
+            pageCardsKey = key.toString();
+            for (PageSpot spot : spots) {
+                add(spot);
+                place(spot, spot.box.x, spot.box.y, spot.box.width, spot.box.height, 0);
+            }
+            pageZone.sprite = pageInkKept[view.ordinal()];
+            repaint();
+        }
+
+        private void card(Rectangle2D.Double box, double radius) {
+            pageCards.add(rr(box, radius));
+        }
+
+        private Rectangle2D.Double mainBox(double height) {
+            return new Rectangle2D.Double(Page.X, Page.TOP, Page.MAIN_W, height);
+        }
+
+        /** One of the up to three cards stacked right of the big one. */
+        private Rectangle2D.Double sideBox(int row) {
+            double height = (Page.H - (Page.SIDE_ROWS - 1) * Page.GAP) / Page.SIDE_ROWS;
+            return new Rectangle2D.Double(Page.SIDE_X, Page.TOP + row * (height + Page.GAP), Page.SIDE_W, height);
+        }
+
+        private void layoutNews() {
+            pageInk.add(g2 -> paintHeader(g2, "JOURNAL DU SERVEUR", "ACTUALITÉS"));
+            PagesContent content = pagesContent;
+            if (content == null) {
+                layoutUnavailable(Icons.NEWS);
+                return;
+            }
+            if (content.news.isEmpty()) {
+                notice(
+                    Icons.NEWS,
+                    "Aucune actualité pour le moment",
+                    "Les annonces du serveur apparaîtront ici dès leur publication.",
+                    null,
+                    null,
+                    null);
+                return;
+            }
+            for (int i = 0; i < content.news.size(); i++) {
+                NewsItem item = content.news.get(i);
+                boolean featured = i == 0;
+                // Only the big card shows its picture - and only once it has arrived (see RemoteImages).
+                BufferedImage picture = featured ? remoteImages.get(item.imageUrl) : null;
+                // The big card is as tall as the column of smaller ones beside it; on its own, as tall
+                // as what it has to say.
+                boolean alone = content.news.size() == 1;
+                Rectangle2D.Double box =
+                    !featured ? sideBox(i - 1) : mainBox(alone ? featuredHeight(item, picture != null) : Page.H);
+                card(box, Page.RADIUS);
+                pageInk.add(g2 -> paintNews(g2, item, box, featured, picture));
+                if (item.url != null) {
+                    spots.add(new PageSpot(box, PageSpot.CARD, null, null, () -> openLink(item.url)));
+                }
+            }
+        }
+
+        private double featuredHeight(NewsItem item, boolean picture) {
+            double width = Page.MAIN_W - 2 * 24;
+            double fixed = 22 + (picture ? Page.PICTURE_H : 0) + (item.tag != null || item.date != null ? 22 + 14 : 0)
+                + wrap(item.title, headlineFont, 0.24, width, 2).size() * 29 + 6 + (item.url != null ? 32 : 0) + 22;
+            int rows = Math.min(wrap(item.text, bodyFont, 0, width, 99).size(), (int) ((Page.H - fixed) / 22.475));
+            return fixed + Math.max(0, rows) * 22.475;
+        }
+
+        private void layoutShop() {
+            pageInk.add(g2 -> paintHeader(g2, "SOUTENIR LE SERVEUR", "BOUTIQUE"));
+            PagesContent content = pagesContent;
+            if (content == null) {
+                layoutUnavailable(Icons.SHOP);
+                return;
+            }
+            if (content.shopUrl != null) {
+                // Top right, level with the title: straight to the web shop.
+                String text = "Ouvrir la boutique";
+                double width = label(text, linkFont, 0.27).width - 0.27 + 8 + 14 + 2 * Mock.LINK_PAD;
+                Rectangle2D.Double box = new Rectangle2D.Double(Page.RIGHT - width, 100, width, Mock.LINK_H);
+                card(box, Mock.LINK_RADIUS);
+                spots.add(new PageSpot(box, PageSpot.ACCENT, text, Icons.EXTERNAL, () -> openLink(content.shopUrl)));
+            }
+            if (content.shop.isEmpty()) {
+                notice(
+                    Icons.SHOP,
+                    "La boutique arrive bientôt",
+                    "Grades, clés et avantages seront présentés ici.",
+                    null,
+                    null,
+                    null);
+                return;
+            }
+            double width = (Page.W - (Page.SHOP_COLUMNS - 1) * Page.GAP) / Page.SHOP_COLUMNS;
+            double height = (Page.H - (Page.SHOP_ROWS - 1) * Page.GAP) / Page.SHOP_ROWS;
+            for (int i = 0; i < content.shop.size(); i++) {
+                ShopItem item = content.shop.get(i);
+                Rectangle2D.Double box = new Rectangle2D.Double(
+                    Page.X + i % Page.SHOP_COLUMNS * (width + Page.GAP),
+                    Page.TOP + i / Page.SHOP_COLUMNS * (height + Page.GAP),
+                    width,
+                    height);
+                // An item without a page of its own leads to the shop's front door.
+                String url = item.url != null ? item.url : content.shopUrl;
+                card(box, Page.RADIUS);
+                pageInk.add(g2 -> paintShopItem(g2, item, box, url != null));
+                if (url != null) {
+                    spots.add(new PageSpot(box, PageSpot.CARD, null, null, () -> openLink(url)));
+                }
+            }
+        }
+
+        private void layoutDiscord() {
+            pageInk.add(g2 -> paintHeader(g2, "COMMUNAUTÉ", "DISCORD"));
+            PagesContent content = pagesContent;
+            if (content == null) {
+                layoutUnavailable(Icons.CHAT);
+                return;
+            }
+            // One wide card for the server itself (icon, name, counters, a few words, Rejoindre) - as
+            // tall as those words need - then a row of up to three smaller ones, down to the bottom of
+            // the page, for what pages.json says goes on there.
+            String words = content.discordText != null ? content.discordText
+                : "Annonces, entraide, recrutement de factions et événements : tout se passe sur le Discord.";
+            List<Label> text = wrap(words, bodyFont, 0, Math.min(Page.W - 2 * 26, 760), 4);
+            Rectangle2D.Double box =
+                new Rectangle2D.Double(Page.X, Page.TOP, Page.W, 26 + 72 + 20 + text.size() * 22.475 + 24);
+            DiscordStats stats = discordStats;
+            BufferedImage icon = stats == null ? null : remoteImages.get(stats.iconUrl);
+            card(box, Page.RADIUS);
+            pageInk.add(g2 -> paintDiscord(g2, content, stats, icon, text, box));
+            if (content.discordUrl != null) {
+                spots.add(
+                    new PageSpot(
+                        joinBox(box),
+                        PageSpot.PRIMARY,
+                        "Rejoindre le Discord",
+                        Icons.EXTERNAL,
+                        () -> openLink(content.discordUrl)));
+            }
+            double width = (Page.W - (Page.SHOP_COLUMNS - 1) * Page.GAP) / Page.SHOP_COLUMNS;
+            double top = box.getMaxY() + Page.GAP;
+            double height = Page.BOTTOM - top;
+            // Icon, title and text sit as one block in the middle of each card's height - the same
+            // block for all three (the tallest), so their icons line up.
+            List<List<Label>> texts = new ArrayList<>();
+            int rows = 0;
+            for (Highlight highlight : content.highlights) {
+                int fits = (int) ((height - 2 * 18 - 40 - 16 - 24) / 20.25);
+                texts.add(wrap(highlight.text, cardTextFont, 0, width - 2 * 22, fits));
+                rows = Math.max(rows, texts.get(texts.size() - 1)
+                    .size());
+            }
+            double inset = (height - (40 + 16 + 24 + rows * 20.25 - 4)) / 2;
+            for (int i = 0; i < content.highlights.size(); i++) {
+                Highlight highlight = content.highlights.get(i);
+                List<Label> lines = texts.get(i);
+                Rectangle2D.Double below = new Rectangle2D.Double(Page.X + i * (width + Page.GAP), top, width, height);
+                card(below, Page.RADIUS);
+                pageInk.add(g2 -> paintHighlight(g2, highlight, lines, below, inset));
+            }
+        }
+
+        /** The Rejoindre button: right side of the server's card, level with its icon. */
+        private Rectangle2D.Double joinBox(Rectangle2D.Double card) {
+            return new Rectangle2D.Double(card.getMaxX() - 26 - 262, card.y + 26 + 12, 262, 48);
+        }
+
+        /** No pages.json has been read (yet): say whether it's on its way or why it isn't coming. */
+        private void layoutUnavailable(Shape icon) {
+            if (pagesLoading || !pagesChecked) {
+                notice(icon, "Chargement…", "Récupération des dernières informations du serveur.", null, null, null);
+            } else {
+                boolean file = pagesError != null && pagesError.startsWith(PAGES_FILE_ERROR);
+                notice(
+                    Icons.ALERT,
+                    "Contenu indisponible",
+                    file ? "Le contenu de cette page n'a pas pu être lu. Il sera de retour très vite."
+                        : "Impossible de récupérer cette page pour le moment. Vérifie ta connexion, puis réessaie.",
+                    pagesError,
+                    "Réessayer",
+                    () -> refreshPages(true));
+            }
+        }
+
+        /** A page with nothing to list: one card with an icon, a line or two, and maybe a button. */
+        private void notice(Shape icon, String title, String text, String detail, String buttonText, Runnable action) {
+            double textX = Page.X + 26 + 44 + 18;
+            double textWidth = Page.X + Page.MAIN_W - 26 - textX;
+            List<Label> lines = wrap(text, bodyFont, 0, textWidth, 3);
+            double height = 26 + 30 + lines.size() * 22.475 + (detail == null ? 0 : 24)
+                + (buttonText == null ? 0 : 18 + Mock.LINK_H) + 24;
+            Rectangle2D.Double box = mainBox(Math.max(height, 26 + 44 + 26));
+            card(box, Page.RADIUS);
+            pageInk.add(g2 -> {
+                iconTile(g2, icon, Page.X + 26, box.y + 26, 44, 21);
+                draw(g2, label(title, cardTitleFont, 0.17), textX, box.y + 26 + 17, INK);
+                double baseline = box.y + 26 + 30 + 15.5;
+                for (Label line : lines) {
+                    draw(g2, line, textX, baseline, INK_DIM);
+                    baseline += 22.475;
+                }
+                if (detail != null) {
+                    draw(g2, clipped(detail, dateFont, 0.25, textWidth), textX, baseline + 2, INK_FAINT);
+                }
+            });
+            if (buttonText != null) {
+                double width = label(buttonText, linkFont, 0.27).width - 0.27 + 8 + 14 + 2 * Mock.LINK_PAD;
+                spots.add(
+                    new PageSpot(
+                        new Rectangle2D.Double(textX, box.getMaxY() - 24 - Mock.LINK_H, width, Mock.LINK_H),
+                        PageSpot.ACCENT,
+                        buttonText,
+                        Icons.REFRESH,
+                        action));
+            }
+        }
+
+        private void paintPage(Graphics2D g2) {
+            for (java.util.function.Consumer<Graphics2D> ink : pageInk) {
+                ink.accept(g2);
+            }
+        }
+
+        /** A page's heading, on the dark left of the artwork: a small ember overline in the status
+         *  row's wide-spaced capitals, and the page's name in the brand's Cinzel. */
+        private void paintHeader(Graphics2D g2, String overline, String title) {
+            draw(g2, label(overline, overlineFont, 2.07), Page.X, Page.OVERLINE_BASELINE, EMBER_BRIGHT);
+            draw(g2, label(title, pageTitleFont, 1.56), Page.X, Page.TITLE_BASELINE, INK);
+        }
+
+        /** The ember-tinted square an icon sits in - the nav rail's active tile, reused as a motif. */
+        private void iconTile(Graphics2D g2, Shape icon, double x, double y, double size, double iconSize) {
+            double k = g2.getTransform()
+                .getScaleX();
+            Rectangle2D.Double tile = snapBox(x, y, size, size, k);
+            g2.setColor(new Color(255, 90, 43, 36));
+            g2.fill(rr(tile, size * 0.27));
+            border(g2, tile, size * 0.27, hairline(k), new Color(255, 146, 66, 64));
+            double inset = (size - iconSize) / 2;
+            strokeIcon(g2, icon, x + inset, y + inset, iconSize, 2, EMBER_BRIGHT, true);
+            if (icon == Icons.NEWS) {
+                // (Feather's "rss" is two arcs and a dot - the dot is filled, like on the nav rail)
+                AffineTransform mock = iconSpace(g2, x + inset, y + inset, iconSize);
+                g2.fill(Icons.NEWS_DOT);
+                g2.setTransform(mock);
+            }
+        }
+
+        private double chipWidth(String text) {
+            return label(text.toUpperCase(java.util.Locale.ROOT), chipFont, 1.1).width - 1.1 + 2 * 9;
+        }
+
+        /** A small capitals tag ("MISE À JOUR", "POPULAIRE"), 22px high, its top-left corner at (x, y). */
+        private void chip(Graphics2D g2, String text, double x, double y) {
+            double k = g2.getTransform()
+                .getScaleX();
+            Rectangle2D.Double box = snapBox(x, y, chipWidth(text), 22, k);
+            g2.setColor(new Color(255, 90, 43, 41));
+            g2.fill(rr(box, 6));
+            border(g2, box, 6, hairline(k), new Color(255, 146, 66, 77));
+            draw(g2, label(text.toUpperCase(java.util.Locale.ROOT), chipFont, 1.1), x + 9, y + 15, EMBER_BRIGHT);
+        }
+
+        private void paintNews(Graphics2D g2, NewsItem item, Rectangle2D.Double box, boolean featured,
+            BufferedImage picture) {
+            double pad = featured ? 24 : 20;
+            double x = box.x + pad;
+            double width = box.width - 2 * pad;
+            double y = box.y + (featured ? 22 : 16);
+            double bottom = box.getMaxY() - (featured ? 22 : 16);
+            if (picture != null) {
+                paintPicture(g2, picture, box);
+                y += Page.PICTURE_H;
+            }
+            double afterTag = x;
+            if (item.tag != null) {
+                chip(g2, item.tag, x, y);
+                afterTag += chipWidth(item.tag) + 10;
+            }
+            if (item.date != null) {
+                Label date = clipped(frenchDate(item.date), dateFont, 0.25, x + width - afterTag);
+                draw(g2, date, afterTag, y + 15.5, INK_FAINT);
+            }
+            if (item.tag != null || item.date != null) {
+                y += 22 + (featured ? 14 : 10);
+            }
+            if (!featured) {
+                // title on one line, then what fits of the text; an arrow in the corner if it leads
+                // somewhere (the title makes room for it when there's no tag/date row above)
+                boolean meta = item.tag != null || item.date != null;
+                if (item.url != null) {
+                    strokeIcon(g2, Icons.ARROW_RIGHT, box.getMaxX() - pad - 16, box.y + 19, 16, 2, INK_FAINT, true);
+                }
+                double titleWidth = width - (item.url != null && !meta ? 28 : 0);
+                draw(g2, clipped(item.title, cardTitleFont, 0.17, titleWidth), x, y + 15, INK);
+                y += 24;
+                for (Label line : wrap(item.text, cardTextFont, 0, width, (int) ((bottom - y) / 20.25))) {
+                    draw(g2, line, x, y + 14, INK_DIM);
+                    y += 20.25;
+                }
+                return;
+            }
+            if (item.url != null) {
+                Label more = label("Lire la suite", moreFont, 0.27);
+                draw(g2, more, x, bottom - 4, EMBER_BRIGHT);
+                strokeIcon(g2, Icons.ARROW_RIGHT, x + more.width + 6, bottom - 16.5, 15, 2.2, EMBER_BRIGHT, true);
+                bottom -= 32;
+            }
+            for (Label line : wrap(item.title, headlineFont, 0.24, width, 2)) {
+                draw(g2, line, x, y + 21, INK);
+                y += 29;
+            }
+            y += 6;
+            for (Label line : wrap(item.text, bodyFont, 0, width, (int) ((bottom - y + 0.5) / 22.475))) {
+                draw(g2, line, x, y + 15.5, INK_DIM);
+                y += 22.475;
+            }
+        }
+
+        /** A news item's picture across the top of its card (object-fit: cover), fading into the card
+         *  at the bottom so the tag under it reads the same on any picture. Left clear of the card's
+         *  hairline border. */
+        private void paintPicture(Graphics2D g2, BufferedImage picture, Rectangle2D.Double box) {
+            double k = g2.getTransform()
+                .getScaleX();
+            double line = hairline(k);
+            Rectangle2D.Double edge = snapBox(box.x, box.y, box.width, Page.PICTURE_H, k);
+            Rectangle2D.Double frame =
+                new Rectangle2D.Double(edge.x + line, edge.y + line, edge.width - 2 * line, edge.height - line);
+            Area shape = new Area(rr(frame.x, frame.y, frame.width, frame.height + Page.RADIUS, Page.RADIUS - line));
+            shape.intersect(new Area(frame));
+
+            double cover = Math.max(frame.width / picture.getWidth(), frame.height / picture.getHeight());
+            double drawW = picture.getWidth() * cover;
+            double drawH = picture.getHeight() * cover;
+            BufferedImage scaled = Fx.resize(
+                picture,
+                Math.max(1, (int) Math.round(drawW * k)),
+                Math.max(1, (int) Math.round(drawH * k)));
+            g2.setPaint(
+                new TexturePaint(
+                    scaled,
+                    new Rectangle2D.Double(
+                        frame.x + (frame.width - drawW) / 2,
+                        frame.y + (frame.height - drawH) / 2,
+                        drawW,
+                        drawH)));
+            g2.fill(shape);
+            Color veil = new Color(17, 9, 8);
+            g2.setPaint(
+                cssGradient(
+                    frame,
+                    180,
+                    new float[] {0F, 0.5F, 1F},
+                    new Color[] {alpha(veil, 0), alpha(veil, 0), alpha(veil, 0.82)}));
+            g2.fill(shape);
+        }
+
+        private void paintShopItem(Graphics2D g2, ShopItem item, Rectangle2D.Double box, boolean link) {
+            double pad = 20;
+            double x = box.x + pad;
+            double width = box.width - 2 * pad;
+            iconTile(g2, Icons.named(item.icon, Icons.SHOP), x, box.y + pad, 44, 21);
+            if (item.tag != null) {
+                chip(g2, item.tag, box.getMaxX() - pad - chipWidth(item.tag), box.y + pad + 11);
+            }
+            double y = box.y + pad + 44 + 16;
+            draw(g2, clipped(item.name, shopNameFont, 0.19, width), x, y + 16, INK);
+            y += 28;
+            double bottom = box.getMaxY() - 22;
+            for (Label line : wrap(item.text, cardTextFont, 0, width, (int) ((bottom - 26 - y) / 20.25))) {
+                draw(g2, line, x, y + 14, INK_DIM);
+                y += 20.25;
+            }
+            double right = box.getMaxX() - pad;
+            if (link) {
+                Label see = label("Voir", moreFont, 0.27);
+                strokeIcon(g2, Icons.ARROW_RIGHT, right - 15, bottom - 12.5, 15, 2.2, INK_DIM, true);
+                draw(g2, see, right - 15 - 6 - see.width, bottom, INK_DIM);
+                right -= 15 + 6 + see.width + 12;
+            }
+            if (item.price != null) {
+                draw(g2, clipped(item.price, priceFont, 0.2, right - x), x, bottom + 1, EMBER_BRIGHT);
+            }
+        }
+
+        private void paintDiscord(Graphics2D g2, PagesContent content, DiscordStats stats, BufferedImage icon,
+            List<Label> text, Rectangle2D.Double box) {
+            double k = g2.getTransform()
+                .getScaleX();
+            double pad = 26;
+            double x = box.x + pad;
+            double y = box.y + pad;
+            Rectangle2D.Double join = joinBox(box);
+
+            // The server's own icon once Discord has sent it, the rail's chat glyph until then.
+            if (icon == null) {
+                iconTile(g2, Icons.CHAT, x, y, 72, 32);
+            } else {
+                Rectangle2D.Double tile = snapBox(x, y, 72, 72, k);
+                BufferedImage scaled =
+                    Fx.resize(icon, (int) Math.round(tile.width * k), (int) Math.round(tile.height * k));
+                g2.setPaint(new TexturePaint(scaled, tile));
+                g2.fill(rr(tile, 20));
+                border(g2, tile, 20, hairline(k), new Color(255, 200, 150, 90));
+            }
+
+            double textX = x + 72 + 20;
+            String name = stats != null && stats.name != null ? stats.name : "Discord FuryMc";
+            draw(g2, clipped(name, headlineFont, 0.24, join.x - 24 - textX), textX, y + 31, INK);
+
+            // The counters, written like the status row above Jouer: "● 128 EN LIGNE • 1 204 MEMBRES".
+            double baseline = y + 59;
+            if (stats != null && stats.online >= 0 && stats.members >= 0) {
+                Rectangle2D.Double dot = snapBox(textX, baseline - 8.5, 8, 8, k);
+                g2.setPaint(
+                    new RadialGradientPaint(
+                        new Point2D.Double(dot.getCenterX(), dot.getCenterY()),
+                        11F,
+                        new float[] {0F, 0.36F, 1F},
+                        new Color[] {alpha(ONLINE_GREEN, 0.55), alpha(ONLINE_GREEN, 0.4), alpha(ONLINE_GREEN, 0)}));
+                g2.fill(new Ellipse2D.Double(dot.getCenterX() - 11, dot.getCenterY() - 11, 22, 22));
+                g2.setColor(ONLINE_GREEN);
+                g2.fill(rr(dot, 4));
+                double at = textX + 8 + Mock.STATUS_GAP;
+                Label online = label(grouped(stats.online) + " EN LIGNE", statusStrongFont, 1.92);
+                draw(g2, online, at, baseline, ONLINE_GREEN);
+                at += online.width + Mock.STATUS_GAP;
+                Label separator = label("•", statusSepFont, 0);
+                draw(g2, separator, at, baseline - 0.5, INK_FAINT);
+                at += separator.width + Mock.STATUS_GAP;
+                String members = grouped(stats.members) + (stats.members == 1 ? " MEMBRE" : " MEMBRES");
+                draw(g2, label(members, statusFont, 1.92), at, baseline, INK_DIM);
+            } else {
+                String waiting = content.discordUrl == null ? "BIENTÔT DISPONIBLE"
+                    : discordLoading ? "CONNEXION À DISCORD..." : "SERVEUR COMMUNAUTAIRE";
+                draw(g2, label(waiting, statusFont, 1.92), textX, baseline, INK_DIM);
+            }
+
+            y += 72 + 20;
+            for (Label line : text) {
+                draw(g2, line, x, y + 15.5, INK_DIM);
+                y += 22.475;
+            }
+
+            // Under the Rejoindre button (a PageSpot, see layoutDiscord): where it leads. Without a link
+            // in pages.json there is no button, only a line saying so.
+            if (content.discordUrl == null) {
+                Label soon = label("Lien d'invitation bientôt disponible", dateFont, 0.25);
+                draw(g2, soon, box.getMaxX() - pad - soon.width, join.getCenterY() + 4.5, INK_FAINT);
+            } else {
+                String shown = content.discordUrl.replaceFirst("^https?://(www\\.)?", "");
+                Label address = clipped(shown, dateFont, 0.25, join.width);
+                draw(g2, address, join.getCenterX() - (address.width - 0.25) / 2, join.getMaxY() + 22, INK_FAINT);
+            }
+        }
+
+        private void paintHighlight(Graphics2D g2, Highlight highlight, List<Label> text, Rectangle2D.Double box,
+            double inset) {
+            double pad = 22;
+            double x = box.x + pad;
+            double width = box.width - 2 * pad;
+            double y = box.y + inset;
+            iconTile(g2, Icons.named(highlight.icon, Icons.STAR), x, y, 40, 19);
+            y += 40 + 16;
+            draw(g2, clipped(highlight.title, cardTitleFont, 0.17, width), x, y + 14, INK);
+            y += 24;
+            for (Label line : text) {
+                draw(g2, line, x, y + 14, INK_DIM);
+                y += 20.25;
+            }
+        }
+
+        /** {@code text} set in at most {@code maxLines} lines no wider than {@code maxWidth}: broken at
+         *  spaces, greedily, with "\n" forcing a new line; when it doesn't all fit, the last line ends
+         *  with an ellipsis. */
+        private List<Label> wrap(String text, Font font, double letterSpacing, double maxWidth, int maxLines) {
+            List<Label> lines = new ArrayList<>();
+            if (text == null || maxLines <= 0) {
+                return lines;
+            }
+            List<String> rows = new ArrayList<>();
+            for (String paragraph : text.split("\n")) {
+                String row = "";
+                for (String word : paragraph.trim()
+                    .split("\\s+")) {
+                    String longer = row.isEmpty() ? word : row + " " + word;
+                    if (!row.isEmpty() && advance(longer, font, letterSpacing) > maxWidth) {
+                        rows.add(row);
+                        row = word;
+                    } else {
+                        row = longer;
+                    }
+                }
+                rows.add(row);
+            }
+            for (int i = 0; i < rows.size() && i < maxLines; i++) {
+                boolean more = i == maxLines - 1 && rows.size() > maxLines;
+                lines.add(clipped(rows.get(i), font, letterSpacing, maxWidth, more));
+            }
+            return lines;
+        }
+
+        /** One line of text, cut with an ellipsis if it's wider than {@code maxWidth}. */
+        private Label clipped(String text, Font font, double letterSpacing, double maxWidth) {
+            return clipped(text, font, letterSpacing, maxWidth, false);
+        }
+
+        /** {@code more}: the text goes on after this line, which therefore ends with an ellipsis even
+         *  if it fits. */
+        private Label clipped(String text, Font font, double letterSpacing, double maxWidth, boolean more) {
+            if (!more && advance(text, font, letterSpacing) <= maxWidth) {
+                return label(text, font, letterSpacing);
+            }
+            String cut = text;
+            while (cut.length() > 1 && advance(ellipsized(cut), font, letterSpacing) > maxWidth) {
+                cut = cut.substring(0, cut.length() - 1);
+            }
+            return label(ellipsized(cut), font, letterSpacing);
+        }
+
+        private String ellipsized(String cut) {
+            return cut.replaceAll("[\\s.,;:!?…-]+$", "") + "…";
+        }
+    }
+
+    /** The pseudo inside the profile pill. While it isn't being edited it's painted like every other
+     *  label of the screen (same outlines, same sub-pixel spacing), so the pill at rest is the mockup's to
+     *  the pixel; once it has the keyboard it's a plain Swing text field again, caret and selection
+     *  included. MainCard resizes the pill around whichever of the two is showing. */
+    private final class PseudoField extends JTextField {
+
+        PseudoField(String text) {
+            super(text);
+        }
+
+        @Override
+        protected void paintComponent(Graphics g) {
+            if (isFocusOwner()) {
+                super.paintComponent(g);
+                return;
+            }
+            Graphics2D g2 = mainCard.mockGraphics(g, this);
+            draw(g2, mainCard.pseudoLabel(), mainCard.pillX + Mock.NAME_X, Mock.PILL_Y + Mock.NAME_BASELINE, INK);
+            g2.dispose();
+        }
+    }
+
+    /** Flat window glyph (minimize / close), exactly the mockup's: no button chrome at all, 68% opaque
+     *  until hovered. */
+    private final class WindowControlButton extends JButton {
 
         private final boolean isClose;
         private boolean hovered;
@@ -936,8 +3921,6 @@ public class FuryMcLauncher extends JFrame {
             setFocusPainted(false);
             setBorderPainted(false);
             setContentAreaFilled(false);
-            setPreferredSize(new Dimension(26, 26));
-            setMaximumSize(getPreferredSize());
             setCursor(java.awt.Cursor.getPredefinedCursor(java.awt.Cursor.HAND_CURSOR));
             addMouseListener(new MouseAdapter() {
 
@@ -957,32 +3940,1571 @@ public class FuryMcLauncher extends JFrame {
 
         @Override
         protected void paintComponent(Graphics g) {
-            Graphics2D g2 = (Graphics2D) g.create();
-            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-
-            int w = getWidth();
-            int h = getHeight();
-            int d = Math.min(w, h) - 1;
-            int cx = (w - d) / 2;
-            int cy = (h - d) / 2;
-
-            g2.setColor(
-                hovered ? (isClose ? new Color(0xE0, 0x5A, 0x5A) : new Color(255, 255, 255, 46))
-                    : new Color(255, 255, 255, 16));
-            g2.fillOval(cx, cy, d, d);
-            g2.setColor(new Color(255, 255, 255, hovered ? 70 : 30));
-            g2.drawOval(cx, cy, d, d);
-
-            g2.setColor(hovered ? Color.WHITE : new Color(255, 255, 255, 190));
-            g2.setStroke(new java.awt.BasicStroke(1.4F));
-            int pad = d / 3;
+            Graphics2D g2 = mainCard.mockGraphics(g, this);
+            // .winctl .icon-btn { opacity: .68 } :hover { opacity: 1 }
+            Color color = alpha(INK, hovered ? 1 : 0.68);
             if (isClose) {
-                g2.drawLine(cx + pad, cy + pad, cx + d - pad, cy + d - pad);
-                g2.drawLine(cx + d - pad, cy + pad, cx + pad, cy + d - pad);
+                strokeIcon(g2, Icons.CLOSE, Mock.CLOSE_X, Mock.ICON_Y, Mock.ICON, 2.2, color, false);
             } else {
-                g2.drawLine(cx + pad, cy + d / 2, cx + d - pad, cy + d / 2);
+                strokeIcon(g2, Icons.MINIMIZE, Mock.MINIMIZE_X, Mock.ICON_Y, Mock.ICON, 2.4, color, false);
             }
             g2.dispose();
+        }
+    }
+
+    /** Hotspot over the decorative bell in the top bar (tooltip + hover) - purely cosmetic since there's
+     *  no real notification feed. The bell is painted by MainCard: the glow of its "notif-dot" reaches
+     *  further than a component this size could paint. */
+    private final class BellIcon extends JComponent {
+
+        private boolean hovered;
+
+        BellIcon() {
+            setOpaque(false);
+            addMouseListener(new MouseAdapter() {
+
+                @Override
+                public void mouseEntered(MouseEvent e) {
+                    hovered = true;
+                    mainCard.refresh();
+                }
+
+                @Override
+                public void mouseExited(MouseEvent e) {
+                    hovered = false;
+                    mainCard.refresh();
+                }
+            });
+        }
+    }
+
+    /** The glyph at the end of the profile pill - the mockup's "logout" icon, drawn as-is. Clicking it
+     *  focuses the pseudo field (see MainCard's constructor): there's no real account session to log out
+     *  of here, just a local offline-mode pseudo to change. */
+    private final class EditPseudoIcon extends JComponent {
+
+        private boolean hovered;
+
+        EditPseudoIcon() {
+            setOpaque(false);
+            setCursor(java.awt.Cursor.getPredefinedCursor(java.awt.Cursor.HAND_CURSOR));
+            addMouseListener(new MouseAdapter() {
+
+                @Override
+                public void mouseEntered(MouseEvent e) {
+                    hovered = true;
+                    repaint();
+                }
+
+                @Override
+                public void mouseExited(MouseEvent e) {
+                    hovered = false;
+                    repaint();
+                }
+            });
+        }
+
+        @Override
+        protected void paintComponent(Graphics g) {
+            Graphics2D g2 = mainCard.mockGraphics(g, this);
+            // .profile-pill svg.logout { width: 13px; height: 13px; opacity: .55; margin-left: 2px }
+            strokeIcon(
+                g2,
+                Icons.LOGOUT,
+                mainCard.pillX + mainCard.pillW - 28,
+                Mock.PILL_Y + 13.5,
+                13,
+                2,
+                alpha(INK, hovered ? 1 : 0.55),
+                false);
+            g2.dispose();
+        }
+    }
+
+    /** One nav-rail icon - the mockup's own glyph, in the muted ink color (ember for the one whose
+     *  screen is showing). The active tile's background and glowing side bar are painted by MainCard,
+     *  under this; what a click does is wired in MainCard's constructor. */
+    private final class NavIconButton extends JButton {
+
+        private final NavGlyph glyph;
+        private final int slot;
+        private boolean hovered;
+
+        NavIconButton(NavGlyph glyph, int slot, String tooltip) {
+            this.glyph = glyph;
+            this.slot = slot;
+            setToolTipText(tooltip);
+            setContentAreaFilled(false);
+            setBorderPainted(false);
+            setFocusPainted(false);
+            setCursor(java.awt.Cursor.getPredefinedCursor(java.awt.Cursor.HAND_CURSOR));
+            addMouseListener(new MouseAdapter() {
+
+                @Override
+                public void mouseEntered(MouseEvent e) {
+                    hovered = true;
+                    repaint();
+                }
+
+                @Override
+                public void mouseExited(MouseEvent e) {
+                    hovered = false;
+                    repaint();
+                }
+            });
+        }
+
+        @Override
+        protected void paintComponent(Graphics g) {
+            Graphics2D g2 = mainCard.mockGraphics(g, this);
+            // (Paramètres, the last slot, opens a dialog: it is never "the current screen")
+            boolean active = slot == mainCard.view.ordinal();
+            double x = Mock.NAV_X;
+            double y = Mock.NAV_Y[slot];
+            if (hovered && !active) {
+                // Not in the mockup, which has no hover states: a faint tile, so the rail answers the mouse.
+                double k = g2.getTransform()
+                    .getScaleX();
+                g2.setColor(new Color(255, 255, 255, 15));
+                g2.fill(rr(snapBox(x, y, Mock.NAV, Mock.NAV, k), 11));
+            }
+            // .nav-item { color: text-muted } .nav-item.active { color: ember-bright } svg { stroke-width: 2 }
+            Color color = active ? EMBER_BRIGHT : hovered ? INK : INK_DIM;
+            double inset = (Mock.NAV - Mock.NAV_ICON) / 2;
+            strokeIcon(g2, Icons.of(glyph), x + inset, y + inset, Mock.NAV_ICON, 2, color, true);
+            if (glyph == NavGlyph.NEWS) {
+                iconSpace(g2, x + inset, y + inset, Mock.NAV_ICON);
+                g2.fill(Icons.NEWS_DOT);
+            }
+            g2.dispose();
+        }
+    }
+
+    /** One of the three link pills under the logo (Discord / Site Web / Boutique): its label, and the
+     *  way it answers the mouse. The frosted pill itself is one of MainCard's glass sprites, under this.
+     *  The mockup shows all three at rest - Boutique singled out in ember - and, being a still, no hover
+     *  state: that part is this launcher's own, in the mockup's vocabulary. A hovered pill brightens,
+     *  its border sharpens and a soft glow spreads around it (painted by MainCard, it reaches past this
+     *  component's rectangle). A click follows the link - see MainCard#followLink. */
+    private final class LinkPill extends JComponent {
+
+        private final String text;
+        private final boolean accent;
+        private final int slot;
+        private final HoverFade hover = new HoverFade(this::hoverChanged);
+        private boolean pressed;
+
+        LinkPill(String text, boolean accent, int slot) {
+            this.text = text;
+            this.accent = accent;
+            this.slot = slot;
+            setOpaque(false);
+            setCursor(java.awt.Cursor.getPredefinedCursor(java.awt.Cursor.HAND_CURSOR));
+            // (registers the pill for tooltips; whether it has one is worked out by getToolTipText below)
+            setToolTipText(text);
+            addMouseListener(new MouseAdapter() {
+
+                @Override
+                public void mouseEntered(MouseEvent e) {
+                    hover.set(true);
+                }
+
+                @Override
+                public void mouseExited(MouseEvent e) {
+                    pressed = false;
+                    hover.set(false);
+                }
+
+                @Override
+                public void mousePressed(MouseEvent e) {
+                    pressed = SwingUtilities.isLeftMouseButton(e);
+                    repaint();
+                }
+
+                @Override
+                public void mouseReleased(MouseEvent e) {
+                    boolean click = pressed && contains(e.getPoint());
+                    pressed = false;
+                    repaint();
+                    if (click) {
+                        mainCard.followLink(LinkPill.this.slot);
+                    }
+                }
+            });
+        }
+
+        /** Back to the unlit, unpressed state at once. */
+        void rest() {
+            pressed = false;
+            hover.reset();
+        }
+
+        private void hoverChanged() {
+            Rectangle2D.Double box = mainCard.linkBoxes[slot];
+            mainCard.repaint(mainCard.area(box.x - 30, box.y - 30, box.width + 60, box.height + 60));
+        }
+
+        /** Only the pill a click can't do anything with has something to add to its label: Site Web
+         *  while pages.json gives no address for it (the other two fall back on their page). */
+        @Override
+        public String getToolTipText(MouseEvent event) {
+            return slot == 1 && mainCard.linkUrl(slot) == null ? text + " (bientôt disponible)" : null;
+        }
+
+        @Override
+        protected void paintComponent(Graphics g) {
+            Graphics2D g2 = mainCard.mockGraphics(g, this);
+            g2.setComposite(AlphaComposite.SrcOver.derive(mainCard.viewFade));
+            Rectangle2D.Double box = mainCard.linkBoxes[slot];
+            float lit = hover.value();
+            if (lit > 0 || pressed) {
+                double k = g2.getTransform()
+                    .getScaleX();
+                Rectangle2D.Double edge = snapBox(box.x, box.y, box.width, box.height, k);
+                g2.setColor(pressed ? new Color(0, 0, 0, 44) : new Color(255, 255, 255, Math.round(20 * lit)));
+                g2.fill(rr(edge, Mock.LINK_RADIUS));
+                border(
+                    g2,
+                    edge,
+                    Mock.LINK_RADIUS,
+                    hairline(k),
+                    accent ? alpha(EMBER_BRIGHT, 0.5 * lit) : new Color(255, 255, 255, Math.round(50 * lit)));
+            }
+            // .link-btn { font: 600 13.5px Rajdhani; letter-spacing: .02em }
+            draw(
+                g2,
+                label(text, mainCard.linkFont, 0.27),
+                box.x + Mock.LINK_PAD,
+                box.y + Mock.LINK_BASELINE,
+                accent ? mix(EMBER_BRIGHT, new Color(0xFF, 0xC4, 0x9E), lit) : mix(INK, Color.WHITE, lit));
+            g2.dispose();
+        }
+    }
+
+    /** Invisible hotspot over the logo. The logo itself is painted by MainCard (it has to sit under
+     *  the link pills and their frosted glass, like in the mockup) - this only eases its zoom in and out
+     *  while the mouse is over it ("fondu" rather than an instant snap, as before). The zoom is gentler
+     *  than it used to be: the mockup's layout leaves the logo much less room to grow into. */
+    private final class HoverLogo extends JComponent {
+
+        private static final float MAX_SCALE = 1.06F;
+        private static final float SCALE_STEP = 0.0075F;
+        private static final int TICK_MS = 15;
+
+        private float targetScale = 1F;
+        private Timer animTimer;
+
+        HoverLogo() {
+            setOpaque(false);
+            setCursor(java.awt.Cursor.getPredefinedCursor(java.awt.Cursor.HAND_CURSOR));
+            addMouseListener(new MouseAdapter() {
+
+                @Override
+                public void mouseEntered(MouseEvent e) {
+                    animateTo(MAX_SCALE);
+                }
+
+                @Override
+                public void mouseExited(MouseEvent e) {
+                    animateTo(1F);
+                }
+            });
+        }
+
+        private void animateTo(float target) {
+            targetScale = target;
+            if (animTimer != null && animTimer.isRunning()) {
+                return;
+            }
+            animTimer = new Timer(TICK_MS, null);
+            animTimer.addActionListener(e -> {
+                float scale = mainCard.logoZoom;
+                if (Math.abs(scale - targetScale) <= SCALE_STEP) {
+                    scale = targetScale;
+                    ((Timer) e.getSource()).stop();
+                } else {
+                    scale += scale < targetScale ? SCALE_STEP : -SCALE_STEP;
+                }
+                mainCard.logoZoom = scale;
+                mainCard.repaint();
+            });
+            animTimer.start();
+        }
+    }
+
+    /** The Jouer button, fused with the download/update progress bar exactly like the mockup's
+     *  .play-btn: a dark base, an ember "fill" whose width tracks the download percent, a sheen sweeping
+     *  across that fill, a download glyph + label on the left and the percent on the right. The mockup
+     *  only shows that in-progress state; at rest the fill simply covers the whole button, with a play
+     *  glyph + "JOUER" centered on it (see setDownloading/setProgress, called from onPlay()). Its drop
+     *  shadow is painted by MainCard, underneath.
+     *
+     *  <p>
+     *  The sheen makes this the one component that repaints many times a second, so everything else is
+     *  rendered once per state into sprites and only blitted from then on. */
+    private final class PlayButton extends JButton {
+
+        private final Font labelFont = Fonts.RAJDHANI_700.deriveFont(15F);
+        private final Font percentFont = Fonts.RAJDHANI_600.deriveFont(14F);
+        private final Font idleFont = Fonts.RAJDHANI_700.deriveFont(16F);
+
+        private boolean hovered;
+        private boolean pressed;
+        private boolean downloading;
+        private int percent;
+        private String busyLabel = BUSY_UPDATING;
+
+        // The button in its current state, as layers (face == null: to redo). Back to front:
+        private Sprite face; // base, fill, border
+        private Sprite sheenLayer; // the sheen - the one picture redone at every frame
+        private Sprite content; // glyph, label, percent
+        private Sprite fillMask; // the shape of the fill, which the sheen is cut out with
+        private double faceDensity;
+        private boolean sheenOnScreen;
+
+        PlayButton() {
+            super("JOUER");
+            setFocusPainted(false);
+            setBorderPainted(false);
+            setContentAreaFilled(false);
+            setCursor(java.awt.Cursor.getPredefinedCursor(java.awt.Cursor.HAND_CURSOR));
+            addMouseListener(new MouseAdapter() {
+
+                @Override
+                public void mouseEntered(MouseEvent e) {
+                    hovered = true;
+                    stateChanged();
+                }
+
+                @Override
+                public void mouseExited(MouseEvent e) {
+                    hovered = false;
+                    pressed = false;
+                    stateChanged();
+                }
+
+                @Override
+                public void mousePressed(MouseEvent e) {
+                    pressed = true;
+                    stateChanged();
+                }
+
+                @Override
+                public void mouseReleased(MouseEvent e) {
+                    pressed = false;
+                    stateChanged();
+                }
+            });
+        }
+
+        private void stateChanged() {
+            face = null;
+            repaint();
+        }
+
+        void setDownloading(boolean downloading) {
+            this.downloading = downloading;
+            if (!downloading) {
+                percent = 0;
+            }
+            setCursor(
+                java.awt.Cursor.getPredefinedCursor(
+                    downloading ? java.awt.Cursor.DEFAULT_CURSOR : java.awt.Cursor.HAND_CURSOR));
+            stateChanged();
+        }
+
+        void setProgress(int percent) {
+            this.percent = Math.max(0, Math.min(100, percent));
+            stateChanged();
+        }
+
+        /** What the button says next to the download glyph while it's busy - "Mise à jour en cours" in
+         *  the mockup, which is only true while something is actually being downloaded. */
+        void setBusyLabel(String busyLabel) {
+            this.busyLabel = busyLabel;
+            stateChanged();
+        }
+
+        /** One animation frame (see MainCard#tick): repaint while the sheen is crossing the fill, and
+         *  once more after it has left. Deliberately tracked here rather than in paintComponent: an ember
+         *  drifting past repaints a corner of the button, which says nothing about the rest of it. */
+        void animate() {
+            boolean crossing = sheen(null, faceDensity);
+            if (crossing || sheenOnScreen) {
+                repaint();
+            }
+            sheenOnScreen = crossing;
+        }
+
+        @Override
+        protected void paintComponent(Graphics g) {
+            Graphics2D g2 = mainCard.mockGraphics(g, this);
+            double k = g2.getTransform()
+                .getScaleX();
+            if (face == null || k != faceDensity) {
+                faceDensity = k;
+                face = mainCard.render(k, Mock.BAR_X, Mock.PLAY_Y, Mock.PLAY_W, Mock.PLAY_H, this::paintFace);
+                content = mainCard.render(k, Mock.BAR_X, Mock.PLAY_Y, Mock.PLAY_W, Mock.PLAY_H, this::paintContent);
+                fillMask = mainCard.render(k, Mock.BAR_X, Mock.PLAY_Y, Mock.PLAY_W, Mock.PLAY_H, mask -> {
+                    mask.setColor(Color.WHITE);
+                    mask.fill(fillShape(k));
+                });
+                int w = face.image.getWidth();
+                int h = face.image.getHeight();
+                if (sheenLayer == null || sheenLayer.image.getWidth() != w || sheenLayer.image.getHeight() != h
+                    || sheenLayer.x != face.x || sheenLayer.y != face.y) {
+                    sheenLayer = new Sprite(new BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB_PRE), face.x, face.y);
+                }
+            }
+            mainCard.blit(g2, face, 1F);
+            if (mainCard.motion) {
+                sheen(g2, k);
+            }
+            mainCard.blit(g2, content, 1F);
+            g2.dispose();
+        }
+
+        /** .play-btn's box, edges on the pixel grid. */
+        private Rectangle2D.Double box(double k) {
+            return snapBox(Mock.BAR_X, Mock.PLAY_Y, Mock.PLAY_W, Mock.PLAY_H, k);
+        }
+
+        /** What is inside the button's 1px border - where its overflow: hidden clips the fill to. */
+        private Rectangle2D.Double inner(double k) {
+            Rectangle2D.Double box = box(k);
+            double line = hairline(k);
+            return new Rectangle2D.Double(box.x + line, box.y + line, box.width - 2 * line, box.height - 2 * line);
+        }
+
+        /** .play-fill { inset: 0; width: 46% } - the whole inside at rest, the done part while busy. */
+        private Rectangle2D.Double fillBox(double k) {
+            Rectangle2D.Double inner = inner(k);
+            double width = downloading ? snap(inner.width * percent / 100.0, k) : inner.width;
+            return new Rectangle2D.Double(inner.x, inner.y, width, inner.height);
+        }
+
+        /** The fill as it shows: its box, less the button's rounded corners. */
+        private Area fillShape(double k) {
+            Area fill = new Area(fillBox(k));
+            fill.intersect(new Area(rr(inner(k), Mock.PLAY_RADIUS - hairline(k))));
+            return fill;
+        }
+
+        private void paintFace(Graphics2D g2) {
+            double k = g2.getTransform()
+                .getScaleX();
+            double line = hairline(k);
+            boolean idle = !downloading;
+
+            // .play-btn { background: linear-gradient(180deg, #2a110c, #1a0908); border-radius: 10px }
+            Rectangle2D.Double box = box(k);
+            g2.setPaint(
+                cssGradient(
+                    box,
+                    180,
+                    new float[] {0F, 1F},
+                    new Color[] {new Color(0x2A, 0x11, 0x0C), new Color(0x1A, 0x09, 0x08)}));
+            g2.fill(rr(box, Mock.PLAY_RADIUS));
+
+            // .play-fill { background: linear-gradient(90deg, ember-deep, ember 70%, ember-bright) }
+            Rectangle2D.Double inner = inner(k);
+            Area inside = new Area(rr(inner, Mock.PLAY_RADIUS - line));
+            Rectangle2D.Double fillBox = fillBox(k);
+            if (fillBox.width > 0) {
+                Area fill = fillShape(k);
+                g2.setPaint(
+                    cssGradient(
+                        fillBox,
+                        90,
+                        new float[] {0F, 0.7F, 1F},
+                        new Color[] {EMBER_DEEP, EMBER, EMBER_BRIGHT}));
+                g2.fill(fill);
+                if (idle && (hovered || pressed)) {
+                    // Not in the mockup, which has no hover states: Jouer lights up / sinks a little.
+                    g2.setColor(pressed ? new Color(0, 0, 0, 28) : new Color(255, 255, 255, 22));
+                    g2.fill(fill);
+                }
+            }
+            if (!idle && fillBox.width < inner.width - line / 2) {
+                paintFillGlow(g2, inside, fillBox, inner.getMaxX());
+            }
+
+            // .play-btn { border: 1px solid rgba(255,148,82,.3) }
+            border(g2, box, Mock.PLAY_RADIUS, line, new Color(255, 148, 82, idle && hovered ? 150 : 77));
+        }
+
+        /** .play-content, which sits above the fill and its sheen. */
+        private void paintContent(Graphics2D g2) {
+            double x = Mock.BAR_X;
+            double y = Mock.PLAY_Y;
+            double w = Mock.PLAY_W;
+            double h = Mock.PLAY_H;
+            if (!downloading) {
+                // Not in the mockup (it only shows a download in progress): play glyph + label, centered.
+                Label label = label(getText(), idleFont, 2.2);
+                double labelWidth = label.width - 2.2;
+                double left = x + (w - (16 + 10 + labelWidth)) / 2;
+                AffineTransform mock = iconSpace(g2, left, y + h / 2 - 8, 16);
+                g2.setColor(Color.WHITE);
+                g2.setStroke(new BasicStroke(2.4F, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+                g2.fill(Icons.PLAY);
+                g2.draw(Icons.PLAY);
+                g2.setTransform(mock);
+                draw(g2, label, left + 16 + 10, y + 31.2, Color.WHITE);
+            } else {
+                // .play-content { padding: 0 16px; gap: 10px } svg 18px, .play-label { 700 15px;
+                // letter-spacing: .02em }, .play-sub { margin-left: auto; 600 14px; rgba(255,255,255,.92) }
+                strokeIcon(g2, Icons.DOWNLOAD, x + 17, y + 17, 18, 2.2, Color.WHITE, true);
+                draw(g2, label(busyLabel, labelFont, 0.3), x + 45, y + 30.5, INK);
+                Label percentLabel = label(percent + "%", percentFont, 0);
+                draw(g2, percentLabel, x + w - 17 - percentLabel.width, y + 30, new Color(255, 255, 255, 235));
+            }
+        }
+
+        /** .play-fill { box-shadow: 0 0 26px 2px rgba(255,120,60,.55) }: what of the fill's glow the
+         *  button's overflow: hidden lets through - a soft ember halo spilling past the fill's right edge
+         *  into the dark part of the bar. The shadow of a rectangle is separable, so it's computed
+         *  directly rather than by blurring anything. */
+        private void paintFillGlow(Graphics2D g2, Area inside, Rectangle2D.Double fillBox, double right) {
+            double k = g2.getTransform()
+                .getScaleX();
+            double sigma = 13;
+            double from = fillBox.getMaxX();
+            double to = Math.min(right, from + 2 + 3 * sigma);
+            int w = Math.max(1, (int) Math.ceil((to - from) * k));
+            int h = Math.max(1, (int) Math.ceil(fillBox.height * k));
+            BufferedImage glow = new BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB);
+            int[] pixels = Fx.pixels(glow);
+            for (int py = 0; py < h; py++) {
+                double across = Fx.coverage(fillBox.y + (py + 0.5) / k, fillBox.y - 2, fillBox.getMaxY() + 2, sigma);
+                for (int px = 0; px < w; px++) {
+                    double along = Fx.coverage(from + (px + 0.5) / k, fillBox.x - 2, from + 2, sigma);
+                    int glowAlpha = (int) Math.round(255 * 0.55 * along * across);
+                    pixels[py * w + px] = glowAlpha << 24 | 255 << 16 | 120 << 8 | 60;
+                }
+            }
+            Area area = new Area(new Rectangle2D.Double(from, fillBox.y, to - from, fillBox.height));
+            area.intersect(inside);
+            g2.setPaint(new TexturePaint(glow, new Rectangle2D.Double(from, fillBox.y, w / k, h / k)));
+            g2.fill(area);
+        }
+
+        /** .play-fill::after { background: linear-gradient(120deg, transparent 30%, rgba(255,255,255,.18) 48%,
+         *  transparent 66%); background-size: 220% 100%; animation: sheen 2.6s linear infinite } - a soft
+         *  diagonal band of light crossing the fill, background-position going from 160% to -60%.
+         *  Draws it on {@code g2} - or, with no g2, only works out whether there is anything to draw right
+         *  now (the band spends part of each cycle off the fill).
+         *
+         *  <p>
+         *  The band is put together in its own little picture and cut out with the fill's mask, rather
+         *  than drawn through g2.clip(shape): plain rectangle fills and blits, which is all that should
+         *  run 30 times a second, and smooth round corners where a clip would leave jagged ones. */
+        private boolean sheen(Graphics2D g2, double k) {
+            if (k <= 0) {
+                return true;
+            }
+            Rectangle2D.Double fill = fillBox(k);
+            if (fill.width <= 0) {
+                return false;
+            }
+            double phase = mainCard.frameTime / 2.6 % 1;
+            double tileWidth = 2.2 * fill.width;
+            double offset = (fill.width - tileWidth) * (1.6 - 2.2 * phase);
+            Graphics2D layer = null;
+            for (int i = -1; i <= 1; i++) {
+                Rectangle2D.Double tile =
+                    new Rectangle2D.Double(fill.x + offset + i * tileWidth, fill.y, tileWidth, fill.height);
+                // The band is the 30%..66% stretch of the tile's gradient line, which runs at 120deg:
+                // across the fill's height that covers these x.
+                double line = 0.866 * tile.width + 0.5 * tile.height;
+                double from = tile.getCenterX() - (0.20 * line + 0.25 * tile.height) / 0.866;
+                double to = tile.getCenterX() + (0.16 * line + 0.25 * tile.height) / 0.866;
+                if (to <= fill.x || from >= fill.getMaxX()) {
+                    continue;
+                }
+                if (g2 == null) {
+                    return true;
+                }
+                if (layer == null) {
+                    layer = sheenLayer.image.createGraphics();
+                    layer.setComposite(AlphaComposite.Clear);
+                    layer.fillRect(0, 0, sheenLayer.image.getWidth(), sheenLayer.image.getHeight());
+                    layer.setComposite(AlphaComposite.SrcOver);
+                    layer.translate(-sheenLayer.x, -sheenLayer.y);
+                    layer.scale(k, k);
+                }
+                Color clear = new Color(255, 255, 255, 0);
+                layer.setPaint(
+                    cssGradient(
+                        tile,
+                        120,
+                        new float[] {0F, 0.30F, 0.48F, 0.66F, 1F},
+                        new Color[] {clear, clear, new Color(255, 255, 255, 46), clear, clear}));
+                layer.fill(fill);
+            }
+            if (layer == null) {
+                return false;
+            }
+            layer.setTransform(new AffineTransform());
+            layer.setComposite(AlphaComposite.DstIn);
+            layer.drawImage(fillMask.image, 0, 0, null);
+            layer.dispose();
+            mainCard.blit(g2, sheenLayer, 1F);
+            return true;
+        }
+    }
+
+    // ---- pages (Actualités / Boutique / Discord) ---------------------------------------------------
+
+    /** The screens the nav rail switches between. HOME is the mockup's own screen (logo, link pills,
+     *  tagline); the three others put a page in that column's place - see MainCard's "pages" section.
+     *  Declared in the rail's order: a view's ordinal is the slot of its nav icon. */
+    private enum View {
+        HOME,
+        NEWS,
+        SHOP,
+        DISCORD
+    }
+
+    /** Where the pages sit, in the same 1240 x 724.625 mockup px as {@link Mock} - there is no mockup
+     *  of these screens, so they borrow the main screen's grid: left edge on the status row's, right
+     *  margin equal to the space between the rail and that edge, bottom clear of the status row. */
+    private static final class Page {
+
+        static final double X = Mock.BAR_X;
+        static final double RIGHT = Mock.W - (Mock.BAR_X - Mock.SIDEBAR_X - Mock.SIDEBAR_W);
+        static final double W = RIGHT - X;
+        static final double OVERLINE_BASELINE = 101;
+        static final double TITLE_BASELINE = 133;
+        static final double TOP = 158;
+        static final double BOTTOM = 580;
+        static final double H = BOTTOM - TOP;
+        static final double GAP = 14;
+        static final double RADIUS = 14;
+        static final double MAIN_W = 592; // the big card on the left (featured news, Discord)
+        static final double SIDE_X = X + MAIN_W + GAP;
+        static final double SIDE_W = RIGHT - SIDE_X;
+        static final int SIDE_ROWS = 3;
+        static final int SHOP_COLUMNS = 3;
+        static final int SHOP_ROWS = 2;
+        static final double PICTURE_H = 190;
+
+        private Page() {}
+    }
+
+    private static final String PAGES_FILE_ERROR = "pages.json : ";
+    private static final long PAGES_FRESH_NANOS = 5 * 60 * 1_000_000_000L;
+    private static final long PAGES_RETRY_NANOS = 15 * 1_000_000_000L;
+    private static final long DISCORD_FRESH_NANOS = 2 * 60 * 1_000_000_000L;
+
+    // What the pages show. Only ever touched on the EDT: the workers below hand their result back
+    // through done(), and MainCard reads these while laying a page out.
+    private PagesContent pagesContent; // null until a pages.json has been read
+    private boolean pagesLoading;
+    private String pagesError; // why the last attempt failed, null if it didn't
+    private boolean pagesChecked; // an attempt has ended, well or not...
+    private long pagesCheckedAt; // ...at this System.nanoTime()
+    private DiscordStats discordStats; // null until Discord has answered for the current invite
+    private boolean discordLoading;
+    private long discordCheckedAt;
+    private String discordCheckedFor;
+    private final RemoteImages remoteImages = new RemoteImages();
+
+    /** Reads pages.json again - unless that was done a moment ago and {@code force} isn't set: called
+     *  when the main screen comes up and every time a page is opened, so a news item published while
+     *  the launcher is running shows up without a restart, and without asking GitHub at every click.
+     *  A failed attempt leaves whatever was read before on screen. */
+    private void refreshPages(boolean force) {
+        if (pagesLoading) {
+            return;
+        }
+        long age = System.nanoTime() - pagesCheckedAt;
+        if (!force && pagesChecked && age < (pagesError == null ? PAGES_FRESH_NANOS : PAGES_RETRY_NANOS)) {
+            return;
+        }
+        pagesLoading = true;
+        mainCard.contentChanged();
+        new SwingWorker<PagesContent, Void>() {
+
+            @Override
+            protected PagesContent doInBackground() throws Exception {
+                try {
+                    return PagesContent.parse(new String(Web.get(PAGES_URL, 512 * 1024), StandardCharsets.UTF_8));
+                } catch (IOException e) {
+                    if ("HTTP 404".equals(e.getMessage())) {
+                        // No pages.json published (yet): not an error to bother a player with - the
+                        // pages show their "nothing here for now" selves, as with an empty file.
+                        return PagesContent.parse("{}");
+                    }
+                    throw e;
+                }
+            }
+
+            @Override
+            protected void done() {
+                pagesLoading = false;
+                pagesChecked = true;
+                pagesCheckedAt = System.nanoTime();
+                try {
+                    pagesContent = get();
+                    pagesError = null;
+                } catch (InterruptedException e) {
+                    pagesError = "Chargement interrompu";
+                } catch (java.util.concurrent.ExecutionException e) {
+                    Throwable cause = e.getCause();
+                    // A syntax error in pages.json is worth spelling out (the file is edited by hand, and
+                    // whoever just edited it is probably the one looking at this screen); anything else
+                    // is the network.
+                    String detail = cause == null ? null : cause.getMessage();
+                    boolean file =
+                        cause instanceof IllegalArgumentException || (detail != null && detail.startsWith("HTTP "));
+                    pagesError = file ? PAGES_FILE_ERROR + detail : "Connexion impossible";
+                }
+                mainCard.contentChanged();
+                if (mainCard.view == View.DISCORD) {
+                    refreshDiscordStats();
+                }
+            }
+        }.execute();
+    }
+
+    /** Asks Discord how many people the server behind links.discord has - its public "get invite"
+     *  endpoint, the one an invite link's own preview is built from: no token, no bot. Only while the
+     *  Discord page is being looked at, and at most every couple of minutes. No answer simply means
+     *  no counters on the page - the Rejoindre button never depends on this. */
+    private void refreshDiscordStats() {
+        String code = discordInviteCode(pagesContent == null ? null : pagesContent.discordUrl);
+        if (code == null || discordLoading) {
+            return;
+        }
+        if (code.equals(discordCheckedFor) && System.nanoTime() - discordCheckedAt < DISCORD_FRESH_NANOS) {
+            return;
+        }
+        if (!code.equals(discordCheckedFor)) {
+            discordStats = null;
+        }
+        discordLoading = true;
+        discordCheckedFor = code;
+        mainCard.contentChanged();
+        new SwingWorker<DiscordStats, Void>() {
+
+            @Override
+            protected DiscordStats doInBackground() throws Exception {
+                String url = "https://discord.com/api/v10/invites/" + code + "?with_counts=true";
+                return DiscordStats.parse(new String(Web.get(url, 256 * 1024), StandardCharsets.UTF_8));
+            }
+
+            @Override
+            protected void done() {
+                discordLoading = false;
+                discordCheckedAt = System.nanoTime();
+                try {
+                    discordStats = get();
+                } catch (Exception e) {
+                    // Offline, rate-limited, an expired invite: the page just goes without the numbers
+                    // (or keeps the ones it already had).
+                }
+                mainCard.contentChanged();
+            }
+        }.execute();
+    }
+
+    /** The code of a Discord invite link ("https://discord.gg/abc" -> "abc"), or null if {@code url}
+     *  isn't one. What comes out only holds letters, digits and dashes - it goes into a request URL. */
+    private static String discordInviteCode(String url) {
+        if (url == null) {
+            return null;
+        }
+        Matcher invite = Pattern.compile("(?i)(?:discord\\.gg|discord(?:app)?\\.com/invite)/([a-z0-9-]{2,40})")
+            .matcher(url);
+        return invite.find() ? invite.group(1) : null;
+    }
+
+    /** {@code raw} as a link the launcher may open or fetch, or null if it isn't one: http(s) only,
+     *  with a host. These come from pages.json and from Discord, i.e. from outside the launcher, and
+     *  Desktop#browse would just as happily "open" a file: URL or a custom protocol. A bare
+     *  "discord.gg/abc" is accepted too, it's what people copy. */
+    private static String webUrl(String raw, boolean secureOnly) {
+        if (raw == null || raw.trim()
+            .isEmpty() || raw.length() > 600) {
+            return null;
+        }
+        String url = raw.trim();
+        if (!url.contains("://")) {
+            url = "https://" + url;
+        }
+        try {
+            URI uri = new URI(url);
+            String scheme = uri.getScheme() == null ? "" : uri.getScheme()
+                .toLowerCase();
+            boolean allowed = scheme.equals("https") || (!secureOnly && scheme.equals("http"));
+            return allowed && uri.getHost() != null ? uri.toASCIIString() : null;
+        } catch (java.net.URISyntaxException e) {
+            return null;
+        }
+    }
+
+    /** Text from outside the launcher (pages.json, Discord's server name) reduced to what the pages'
+     *  typeface can draw: an emoji or a letter of another alphabet would otherwise show as an empty
+     *  box. Line breaks are kept, every other kind of space becomes a plain one. Null if nothing is
+     *  left. */
+    private static String displayable(String text) {
+        if (text == null) {
+            return null;
+        }
+        StringBuilder out = new StringBuilder();
+        text.codePoints()
+            .forEach(c -> {
+                int type = Character.getType(c);
+                if (c == '\n') {
+                    out.append('\n');
+                } else if (Character.isWhitespace(c) || Character.isSpaceChar(c)) {
+                    out.append(' ');
+                } else if (type != Character.CONTROL && type != Character.FORMAT && Fonts.RAJDHANI_500.canDisplay(c)) {
+                    out.appendCodePoint(c);
+                }
+            });
+        String kept = out.toString()
+            .replaceAll(" {2,}", " ")
+            .trim();
+        return kept.isEmpty() ? null : kept;
+    }
+
+    /** The width label(text, font, letterSpacing) would have, without building (or caching) its
+     *  outline - what breaking a paragraph into lines asks for, word after word. */
+    private static double advance(String text, Font font, double letterSpacing) {
+        GlyphVector glyphs = font.createGlyphVector(LABEL_CONTEXT, text);
+        int count = glyphs.getNumGlyphs();
+        return glyphs.getGlyphPosition(count)
+            .getX() + letterSpacing * count;
+    }
+
+    private static final String[] MONTHS = {"janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août",
+        "septembre", "octobre", "novembre", "décembre"};
+
+    /** "2026-12-05" -> "5 décembre 2026". The month names are spelled out here rather than asked of
+     *  java.time, whose French ones depend on the locale data the bundled runtime happens to carry.
+     *  Anything that isn't an ISO date is shown as written ("Cette semaine" is a fine date too). */
+    private static String frenchDate(String date) {
+        Matcher iso = Pattern.compile("(\\d{4})-(\\d{1,2})-(\\d{1,2})")
+            .matcher(date);
+        if (!iso.matches()) {
+            return date;
+        }
+        int month = Integer.parseInt(iso.group(2));
+        int day = Integer.parseInt(iso.group(3));
+        if (month < 1 || month > 12 || day < 1 || day > 31) {
+            return date;
+        }
+        return (day == 1 ? "1er" : String.valueOf(day)) + " " + MONTHS[month - 1] + " " + iso.group(1);
+    }
+
+    /** 1204 -> "1 204". */
+    private static String grouped(int count) {
+        String digits = String.valueOf(count);
+        StringBuilder out = new StringBuilder();
+        for (int i = 0; i < digits.length(); i++) {
+            if (i > 0 && (digits.length() - i) % 3 == 0) {
+                out.append(' ');
+            }
+            out.append(digits.charAt(i));
+        }
+        return out.toString();
+    }
+
+    private static Color mix(Color from, Color to, float amount) {
+        return new Color(
+            Math.round(from.getRed() + (to.getRed() - from.getRed()) * amount),
+            Math.round(from.getGreen() + (to.getGreen() - from.getGreen()) * amount),
+            Math.round(from.getBlue() + (to.getBlue() - from.getBlue()) * amount));
+    }
+
+    /** Opens {@code url} (already checked by {@link #webUrl}) in the player's browser. */
+    private void openLink(String url) {
+        if (url == null) {
+            return;
+        }
+        try {
+            Desktop.getDesktop()
+                .browse(URI.create(url));
+        } catch (Exception e) {
+            setOperationStatus("Erreur : impossible d'ouvrir le navigateur");
+        }
+    }
+
+    /** The few web requests the pages make: small, bounded in size and in time (the whole exchange,
+     *  not just the connection - see UpdateManager#fetchManifest for what happens otherwise), and
+     *  never on the EDT. */
+    private static final class Web {
+
+        private static final HttpClient CLIENT = HttpClient.newBuilder()
+            .connectTimeout(Duration.ofSeconds(10))
+            .followRedirects(HttpClient.Redirect.NORMAL)
+            .build();
+
+        private Web() {}
+
+        static byte[] get(String url, int maxBytes) throws IOException, InterruptedException {
+            HttpRequest request = HttpRequest.newBuilder(URI.create(url))
+                .timeout(Duration.ofSeconds(15))
+                .header("User-Agent", "FuryMcLauncher/" + LAUNCHER_VERSION)
+                .GET()
+                .build();
+            java.util.concurrent.CompletableFuture<HttpResponse<byte[]>> pending =
+                CLIENT.sendAsync(request, HttpResponse.BodyHandlers.ofByteArray());
+            HttpResponse<byte[]> response;
+            try {
+                response = pending.get(20, java.util.concurrent.TimeUnit.SECONDS);
+            } catch (java.util.concurrent.TimeoutException e) {
+                pending.cancel(true);
+                throw new IOException("délai dépassé");
+            } catch (java.util.concurrent.ExecutionException e) {
+                throw new IOException(String.valueOf(e.getCause()));
+            }
+            if (response.statusCode() != 200) {
+                throw new IOException("HTTP " + response.statusCode());
+            }
+            if (response.body().length > maxBytes) {
+                throw new IOException("réponse trop volumineuse");
+            }
+            return response.body();
+        }
+    }
+
+    /** Just enough JSON for pages.json and Discord's reply. The project deliberately has no JSON
+     *  library (see VersionManifest), and unlike the flat manifest these two are nested: a regex won't
+     *  do. Objects come back as Map, arrays as List, numbers as Double, plus String, Boolean and null.
+     *  A comma left after the last item is forgiven - pages.json is edited by hand - and what is wrong
+     *  is reported with its line, for the same reason. */
+    private static final class Json {
+
+        private final String text;
+        private int at;
+        private int depth;
+
+        private Json(String text) {
+            this.text = text;
+        }
+
+        static Object parse(String text) {
+            Json json = new Json(text.startsWith("﻿") ? text.substring(1) : text);
+            Object value = json.value();
+            json.blanks();
+            if (json.at < json.text.length()) {
+                throw json.error("texte en trop après la fin");
+            }
+            return value;
+        }
+
+        /** {@code value} if it's an object, else an empty one - lets the reader walk a file whose shape
+         *  isn't the expected one without a check at every step. */
+        static Map<?, ?> object(Object value) {
+            return value instanceof Map ? (Map<?, ?>) value : new HashMap<String, Object>();
+        }
+
+        static List<?> array(Object value) {
+            return value instanceof List ? (List<?>) value : new ArrayList<Object>();
+        }
+
+        /** A string - or a number, as text: {@code "price": 5} is as good as {@code "price": "5"} -
+         *  trimmed and cut to {@code max} characters; null for anything else, or if empty. */
+        static String text(Object value, int max) {
+            String text = null;
+            if (value instanceof String) {
+                text = ((String) value).trim();
+            } else if (value instanceof Double) {
+                double number = (Double) value;
+                text = number == Math.rint(number) && Math.abs(number) < 1e15 ? String.valueOf((long) number)
+                    : String.valueOf(number);
+            }
+            if (text == null || text.isEmpty()) {
+                return null;
+            }
+            return text.length() > max ? text.substring(0, max)
+                .trim() + "…" : text;
+        }
+
+        static int whole(Object value, int otherwise) {
+            return value instanceof Double ? (int) Math.max(0, Math.min(Integer.MAX_VALUE, (Double) value)) : otherwise;
+        }
+
+        private IllegalArgumentException error(String what) {
+            int line = 1;
+            for (int i = 0; i < at && i < text.length(); i++) {
+                if (text.charAt(i) == '\n') {
+                    line++;
+                }
+            }
+            return new IllegalArgumentException(what + " (ligne " + line + ")");
+        }
+
+        private void blanks() {
+            while (at < text.length() && Character.isWhitespace(text.charAt(at))) {
+                at++;
+            }
+        }
+
+        private Object value() {
+            blanks();
+            if (at >= text.length()) {
+                throw error("fin inattendue");
+            }
+            char c = text.charAt(at);
+            if (c == '{') {
+                return object();
+            }
+            if (c == '[') {
+                return array();
+            }
+            if (c == '"') {
+                return string();
+            }
+            for (String word : new String[] {"true", "false", "null"}) {
+                if (text.startsWith(word, at)) {
+                    at += word.length();
+                    return word.equals("null") ? null : Boolean.valueOf(word);
+                }
+            }
+            int start = at;
+            while (at < text.length() && "+-.0123456789eE".indexOf(text.charAt(at)) >= 0) {
+                at++;
+            }
+            try {
+                return Double.valueOf(text.substring(start, at));
+            } catch (NumberFormatException e) {
+                at = start;
+                throw error("valeur inattendue");
+            }
+        }
+
+        private Map<String, Object> object() {
+            if (++depth > 32) {
+                throw error("imbrication trop profonde");
+            }
+            Map<String, Object> members = new LinkedHashMap<>();
+            at++;
+            while (true) {
+                blanks();
+                if (at < text.length() && text.charAt(at) == '}') {
+                    at++;
+                    depth--;
+                    return members;
+                }
+                if (at >= text.length() || text.charAt(at) != '"') {
+                    throw error("nom entre guillemets attendu");
+                }
+                String name = string();
+                blanks();
+                if (at >= text.length() || text.charAt(at) != ':') {
+                    throw error("« : » attendu après \"" + name + "\"");
+                }
+                at++;
+                members.put(name, value());
+                separator('}');
+            }
+        }
+
+        private List<Object> array() {
+            if (++depth > 32) {
+                throw error("imbrication trop profonde");
+            }
+            List<Object> items = new ArrayList<>();
+            at++;
+            while (true) {
+                blanks();
+                if (at < text.length() && text.charAt(at) == ']') {
+                    at++;
+                    depth--;
+                    return items;
+                }
+                items.add(value());
+                separator(']');
+            }
+        }
+
+        /** After a member or an item: a comma, or the closing bracket (left for the caller to read). */
+        private void separator(char closing) {
+            blanks();
+            if (at < text.length() && text.charAt(at) == ',') {
+                at++;
+            } else if (at >= text.length() || text.charAt(at) != closing) {
+                throw error("« , » ou « " + closing + " » attendu");
+            }
+        }
+
+        private String string() {
+            StringBuilder out = new StringBuilder();
+            at++;
+            while (true) {
+                if (at >= text.length()) {
+                    throw error("guillemet fermant manquant");
+                }
+                char c = text.charAt(at++);
+                if (c == '"') {
+                    return out.toString();
+                }
+                if (c != '\\') {
+                    out.append(c);
+                    continue;
+                }
+                if (at >= text.length()) {
+                    throw error("guillemet fermant manquant");
+                }
+                char escaped = text.charAt(at++);
+                switch (escaped) {
+                    case 'n':
+                        out.append('\n');
+                        break;
+                    case 't':
+                        out.append(' ');
+                        break;
+                    case 'r':
+                    case 'b':
+                    case 'f':
+                        break;
+                    case 'u':
+                        if (at + 4 > text.length()) {
+                            throw error("séquence \\u incomplète");
+                        }
+                        try {
+                            out.append((char) Integer.parseInt(text.substring(at, at + 4), 16));
+                        } catch (NumberFormatException e) {
+                            throw error("séquence \\u invalide");
+                        }
+                        at += 4;
+                        break;
+                    default:
+                        out.append(escaped); // \" \\ \/
+                }
+            }
+        }
+    }
+
+    /** What pages.json says: the three links, the news, the shop's showcase and the Discord page's
+     *  words. Every field is optional and unknown ones are ignored, so the file can grow without
+     *  breaking the launchers already out there:
+     *
+     *  <pre>
+     *  {
+     *    "links": { "discord": "https://discord.gg/...", "site": "https://...", "shop": "https://..." },
+     *    "news": [
+     *      { "date": "2026-12-05", "tag": "Mise à jour", "title": "...", "text": "...",
+     *        "image": "https://.../picture.png", "url": "https://..." }
+     *    ],
+     *    "shop": [
+     *      { "name": "...", "price": "4,99 €", "text": "...", "icon": "award", "tag": "Populaire",
+     *        "url": "https://..." }
+     *    ],
+     *    "discord": {
+     *      "text": "...",
+     *      "highlights": [ { "icon": "bell", "title": "...", "text": "..." } ]
+     *    }
+     *  }
+     *  </pre>
+     *
+     *  <p>
+     *  The pages show the first {@value #NEWS_SHOWN} news items (the very first one big, with its
+     *  picture), the first {@value #SHOP_SHOWN} shop items and the first {@value Page#SIDE_ROWS}
+     *  highlights, in the file's order. "icon" is one of the names in {@link Icons#named}. */
+    private static final class PagesContent {
+
+        static final int NEWS_SHOWN = 1 + Page.SIDE_ROWS;
+        static final int SHOP_SHOWN = Page.SHOP_COLUMNS * Page.SHOP_ROWS;
+
+        final String discordUrl;
+        final String siteUrl;
+        final String shopUrl;
+        final List<NewsItem> news = new ArrayList<>();
+        final List<ShopItem> shop = new ArrayList<>();
+        final String discordText;
+        final List<Highlight> highlights = new ArrayList<>();
+
+        private PagesContent(Map<?, ?> root) {
+            Map<?, ?> links = Json.object(root.get("links"));
+            discordUrl = webUrl(Json.text(links.get("discord"), 600), false);
+            siteUrl = webUrl(Json.text(links.get("site"), 600), false);
+            shopUrl = webUrl(Json.text(links.get("shop"), 600), false);
+            for (Object entry : Json.array(root.get("news"))) {
+                Map<?, ?> item = Json.object(entry);
+                String title = words(item.get("title"), 140);
+                if (title != null && news.size() < NEWS_SHOWN) {
+                    news.add(
+                        new NewsItem(
+                            words(item.get("date"), 40),
+                            words(item.get("tag"), 28),
+                            title,
+                            words(item.get("text"), 1500),
+                            webUrl(Json.text(item.get("image"), 600), true),
+                            webUrl(Json.text(item.get("url"), 600), false)));
+                }
+            }
+            for (Object entry : Json.array(root.get("shop"))) {
+                Map<?, ?> item = Json.object(entry);
+                String name = words(item.get("name"), 60);
+                if (name != null && shop.size() < SHOP_SHOWN) {
+                    shop.add(
+                        new ShopItem(
+                            name,
+                            words(item.get("price"), 24),
+                            words(item.get("text"), 400),
+                            Json.text(item.get("icon"), 24),
+                            words(item.get("tag"), 24),
+                            webUrl(Json.text(item.get("url"), 600), false)));
+                }
+            }
+            Map<?, ?> discord = Json.object(root.get("discord"));
+            discordText = words(discord.get("text"), 600);
+            for (Object entry : Json.array(discord.get("highlights"))) {
+                Map<?, ?> item = Json.object(entry);
+                String title = words(item.get("title"), 60);
+                if (title != null && highlights.size() < Page.SIDE_ROWS) {
+                    highlights
+                        .add(new Highlight(Json.text(item.get("icon"), 24), title, words(item.get("text"), 400)));
+                }
+            }
+        }
+
+        /** A field that ends up drawn on a page (see displayable). */
+        private static String words(Object value, int max) {
+            return displayable(Json.text(value, max));
+        }
+
+        static PagesContent parse(String json) {
+            Object root = Json.parse(json);
+            if (!(root instanceof Map)) {
+                throw new IllegalArgumentException("le fichier doit commencer par « { »");
+            }
+            return new PagesContent((Map<?, ?>) root);
+        }
+    }
+
+    private static final class NewsItem {
+
+        final String date;
+        final String tag;
+        final String title;
+        final String text;
+        final String imageUrl;
+        final String url;
+
+        NewsItem(String date, String tag, String title, String text, String imageUrl, String url) {
+            this.date = date;
+            this.tag = tag;
+            this.title = title;
+            this.text = text;
+            this.imageUrl = imageUrl;
+            this.url = url;
+        }
+    }
+
+    private static final class ShopItem {
+
+        final String name;
+        final String price;
+        final String text;
+        final String icon;
+        final String tag;
+        final String url;
+
+        ShopItem(String name, String price, String text, String icon, String tag, String url) {
+            this.name = name;
+            this.price = price;
+            this.text = text;
+            this.icon = icon;
+            this.tag = tag;
+            this.url = url;
+        }
+    }
+
+    private static final class Highlight {
+
+        final String icon;
+        final String title;
+        final String text;
+
+        Highlight(String icon, String title, String text) {
+            this.icon = icon;
+            this.title = title;
+            this.text = text;
+        }
+    }
+
+    /** What Discord says about the server an invite leads to (GET /invites/{code}?with_counts=true):
+     *  its name, its icon and two approximate head counts. */
+    private static final class DiscordStats {
+
+        final String name;
+        final String iconUrl;
+        final int members;
+        final int online;
+
+        private DiscordStats(String name, String iconUrl, int members, int online) {
+            this.name = name;
+            this.iconUrl = iconUrl;
+            this.members = members;
+            this.online = online;
+        }
+
+        static DiscordStats parse(String json) {
+            Map<?, ?> invite = Json.object(Json.parse(json));
+            Map<?, ?> guild = Json.object(invite.get("guild"));
+            String id = Json.text(guild.get("id"), 32);
+            String icon = Json.text(guild.get("icon"), 64);
+            // Both go into a URL: digits only for the id, the hash's own alphabet for the icon.
+            boolean hasIcon = id != null && icon != null && id.matches("\\d+") && icon.matches("[A-Za-z0-9_]+");
+            return new DiscordStats(
+                displayable(Json.text(guild.get("name"), 60)),
+                hasIcon ? "https://cdn.discordapp.com/icons/" + id + "/" + icon + ".png?size=128" : null,
+                Json.whole(invite.get("approximate_member_count"), -1),
+                Json.whole(invite.get("approximate_presence_count"), -1));
+        }
+    }
+
+    /** Pictures the pages show from the web (a news item's image, the Discord server's icon), fetched
+     *  once each on a background thread. A picture is decoration: until it's there - or if it never
+     *  comes - the page is simply laid out without it. EDT only, apart from the fetch itself. */
+    private final class RemoteImages {
+
+        private static final int MAX_BYTES = 4 * 1024 * 1024;
+        private static final int MAX_SIDE = 4096;
+
+        // url -> the picture; a null value means "asked for, not there (yet)"
+        private final Map<String, BufferedImage> pictures = new HashMap<>();
+
+        BufferedImage get(String url) {
+            if (url == null) {
+                return null;
+            }
+            if (pictures.containsKey(url)) {
+                return pictures.get(url);
+            }
+            if (pictures.size() > 40) {
+                pictures.clear();
+            }
+            pictures.put(url, null);
+            Thread fetch = new Thread(() -> {
+                BufferedImage picture = null;
+                try {
+                    picture = decode(Web.get(url, MAX_BYTES));
+                } catch (Throwable t) {
+                    // Unreachable, not an image, a format ImageIO doesn't read (WebP...): no picture.
+                }
+                BufferedImage result = picture;
+                if (result != null) {
+                    SwingUtilities.invokeLater(() -> {
+                        pictures.put(url, result);
+                        mainCard.contentChanged();
+                    });
+                }
+            }, "furymc-picture");
+            fetch.setDaemon(true);
+            fetch.start();
+            return null;
+        }
+
+        /** Checks the size announced in the file's header before decoding anything: a few kB of PNG
+         *  can claim to be 30000 px wide. */
+        private BufferedImage decode(byte[] bytes) throws IOException {
+            try (javax.imageio.stream.ImageInputStream in =
+                ImageIO.createImageInputStream(new ByteArrayInputStream(bytes))) {
+                java.util.Iterator<javax.imageio.ImageReader> readers = ImageIO.getImageReaders(in);
+                if (!readers.hasNext()) {
+                    return null;
+                }
+                javax.imageio.ImageReader reader = readers.next();
+                try {
+                    reader.setInput(in);
+                    if (reader.getWidth(0) > MAX_SIDE || reader.getHeight(0) > MAX_SIDE) {
+                        return null;
+                    }
+                    return reader.read(0);
+                } finally {
+                    reader.dispose();
+                }
+            }
+        }
+    }
+
+    /** Eases a hover highlight in and out instead of snapping it: 0 at rest, 1 fully lit, about a
+     *  tenth of a second from one to the other. */
+    private static final class HoverFade {
+
+        private static final float STEP = 0.15F;
+
+        private final Runnable onChange;
+        private final Timer timer = new Timer(15, e -> step());
+        private boolean lit;
+        private float value;
+
+        HoverFade(Runnable onChange) {
+            this.onChange = onChange;
+        }
+
+        void set(boolean lit) {
+            this.lit = lit;
+            timer.start();
+        }
+
+        float value() {
+            return value;
+        }
+
+        /** Unlit, now - for a component that has just been hidden. */
+        void reset() {
+            timer.stop();
+            lit = false;
+            value = 0F;
+        }
+
+        private void step() {
+            value = lit ? Math.min(1F, value + STEP) : Math.max(0F, value - STEP);
+            if (value == (lit ? 1F : 0F)) {
+                timer.stop();
+            }
+            onChange.run();
+        }
+    }
+
+    /** Something clickable on a page: a whole card (it only answers the mouse with a highlight - what
+     *  the card shows is painted by MainCard, under it), or one of the two kinds of button, which paint
+     *  themselves. Placed by MainCard on {@link #box}, in mockup px. */
+    private final class PageSpot extends JComponent {
+
+        static final int CARD = 0;
+        static final int ACCENT = 1; // the mockup's .link-btn.accent, as on the Boutique pill
+        static final int PRIMARY = 2; // filled like the Jouer button
+
+        final Rectangle2D.Double box;
+        private final int kind;
+        private final String text;
+        private final Shape icon;
+        private final Runnable action;
+        private final HoverFade hover = new HoverFade(this::repaint);
+        private boolean pressed;
+        private Sprite face; // a button's picture in the state below (cards have none)
+        private float faceLit;
+        private boolean facePressed;
+        private double faceDensity;
+
+        PageSpot(Rectangle2D.Double box, int kind, String text, Shape icon, Runnable action) {
+            this.box = box;
+            this.kind = kind;
+            this.text = text;
+            this.icon = icon;
+            this.action = action;
+            setOpaque(false);
+            setCursor(java.awt.Cursor.getPredefinedCursor(java.awt.Cursor.HAND_CURSOR));
+            addMouseListener(new MouseAdapter() {
+
+                @Override
+                public void mouseEntered(MouseEvent e) {
+                    hover.set(true);
+                }
+
+                @Override
+                public void mouseExited(MouseEvent e) {
+                    pressed = false;
+                    hover.set(false);
+                }
+
+                @Override
+                public void mousePressed(MouseEvent e) {
+                    pressed = SwingUtilities.isLeftMouseButton(e);
+                    repaint();
+                }
+
+                @Override
+                public void mouseReleased(MouseEvent e) {
+                    boolean click = pressed && contains(e.getPoint());
+                    pressed = false;
+                    repaint();
+                    if (click) {
+                        PageSpot.this.action.run();
+                    }
+                }
+            });
+        }
+
+        @Override
+        protected void paintComponent(Graphics g) {
+            Graphics2D g2 = mainCard.mockGraphics(g, this);
+            double k = g2.getTransform()
+                .getScaleX();
+            float lit = hover.value();
+            if (kind == CARD) {
+                // Nothing at rest; lit, a paler card with an ember edge.
+                if (lit > 0 || pressed) {
+                    g2.setComposite(AlphaComposite.SrcOver.derive(mainCard.viewFade));
+                    Rectangle2D.Double edge = snapBox(box.x, box.y, box.width, box.height, k);
+                    g2.setColor(pressed ? new Color(0, 0, 0, 30) : new Color(255, 255, 255, Math.round(10 * lit)));
+                    g2.fill(rr(edge, Page.RADIUS));
+                    border(g2, edge, Page.RADIUS, hairline(k), alpha(EMBER_BRIGHT, 0.5 * lit));
+                }
+                g2.dispose();
+                return;
+            }
+            // A button is drawn once per state into a sprite and blitted from it, like Jouer: the embers
+            // have a corner of it repainted many times a second, and a gradient filled piecemeal
+            // doesn't come out exactly like the same gradient filled in one go.
+            if (face == null || lit != faceLit || pressed != facePressed || k != faceDensity) {
+                faceLit = lit;
+                facePressed = pressed;
+                faceDensity = k;
+                face = mainCard.render(k, box.x, box.y, box.width, box.height, this::paintFace);
+            }
+            mainCard.blit(g2, face, mainCard.viewFade);
+            g2.dispose();
+        }
+
+        private void paintFace(Graphics2D g2) {
+            double k = g2.getTransform()
+                .getScaleX();
+            double line = hairline(k);
+            float lit = hover.value();
+            Rectangle2D.Double edge = snapBox(box.x, box.y, box.width, box.height, k);
+            double radius = kind == ACCENT ? Mock.LINK_RADIUS : Mock.PLAY_RADIUS;
+            Shape shape = rr(edge, radius);
+            if (kind == ACCENT) {
+                g2.setPaint(
+                    cssGradient(
+                        edge,
+                        135,
+                        new float[] {0F, 1F},
+                        new Color[] {new Color(255, 90, 43, 71), new Color(126, 24, 15, 71)}));
+                g2.fill(shape);
+                g2.setColor(pressed ? new Color(0, 0, 0, 40) : new Color(255, 255, 255, Math.round(24 * lit)));
+                g2.fill(shape);
+                border(g2, edge, radius, line, alpha(EMBER_BRIGHT, 0.35 + 0.4 * lit));
+            } else {
+                // .play-fill's gradient, and .play-btn's border
+                g2.setPaint(
+                    cssGradient(edge, 90, new float[] {0F, 0.7F, 1F}, new Color[] {EMBER_DEEP, EMBER, EMBER_BRIGHT}));
+                g2.fill(shape);
+                g2.setColor(pressed ? new Color(0, 0, 0, 28) : new Color(255, 255, 255, Math.round(24 * lit)));
+                g2.fill(shape);
+                border(g2, edge, radius, line, alpha(EMBER_BRIGHT, 0.3 + 0.3 * lit));
+            }
+            // Label and icon, centered together.
+            Color ink = kind == ACCENT ? EMBER_BRIGHT : Color.WHITE;
+            double iconSize = kind == ACCENT ? 14 : 17;
+            double gap = kind == ACCENT ? 8 : 10;
+            double letterSpacing = kind == ACCENT ? 0.27 : 0.6;
+            Label label = label(text, kind == ACCENT ? mainCard.linkFont : mainCard.buttonFont, letterSpacing);
+            double width = label.width - letterSpacing + (icon == null ? 0 : gap + iconSize);
+            double x = box.x + (box.width - width) / 2;
+            double middle = box.y + box.height / 2;
+            draw(g2, label, x, middle + (kind == ACCENT ? 4.6 : 5.3), ink);
+            if (icon != null) {
+                strokeIcon(
+                    g2,
+                    icon,
+                    x + label.width - letterSpacing + gap,
+                    middle - iconSize / 2,
+                    iconSize,
+                    2.2,
+                    ink,
+                    true);
+            }
         }
     }
 
@@ -1125,668 +5647,135 @@ public class FuryMcLauncher extends JFrame {
         }
     }
 
-    /** Thin gold-on-dark progress bar shown under the status label during onPlay's update check/download -
-     *  hidden until then (see buildMainCard), so it doesn't clutter the main card the rest of the time. */
-    private static class GameProgressBar extends JComponent {
+    /** Real Minecraft Server List Ping (the same handshake+status protocol every vanilla/modded 1.7+
+     *  server answers, version-agnostic by design) against the actual FuryMc server - feeds the status
+     *  row's player count (see refreshStatusRow) with a REAL number, never a fabricated
+     *  one. Re-pings every PING_INTERVAL_MS on its own daemon thread; a failed ping (server down, bad
+     *  network) just reports offline rather than retrying aggressively or crashing the launcher. */
+    private static class ServerStatusPinger {
 
-        private int percent;
+        private static final long PING_INTERVAL_MS = 30_000;
+        private static final int SOCKET_TIMEOUT_MS = 4_000;
 
-        GameProgressBar() {
-            setPreferredSize(new Dimension(200, 6));
-            setOpaque(false);
-            setVisible(false);
+        private final java.util.function.Supplier<String> addressSupplier;
+        private volatile boolean running;
+        private Thread thread;
+
+        ServerStatusPinger(java.util.function.Supplier<String> addressSupplier) {
+            this.addressSupplier = addressSupplier;
         }
 
-        void setProgress(int percent) {
-            this.percent = Math.max(0, Math.min(100, percent));
-            repaint();
-        }
-
-        @Override
-        protected void paintComponent(Graphics g) {
-            Graphics2D g2 = (Graphics2D) g.create();
-            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-
-            int h = getHeight();
-            g2.setColor(new Color(255, 255, 255, 40));
-            g2.fillRoundRect(0, 0, getWidth(), h, h, h);
-
-            int filledWidth = Math.max(h, Math.round(getWidth() * (percent / 100F)));
-            g2.setColor(GOLD);
-            g2.fillRoundRect(0, 0, filledWidth, h, h, h);
-
-            g2.dispose();
-        }
-    }
-
-    /** Dark panel behind the whole sidebar column - a top-to-bottom gradient plus a faint purple glow
-     *  near the top-left (matching the reference DA), and a 1px gold hairline on the right edge to
-     *  separate it from the art panel. Opaque so it fully covers whatever RootPanel's shared background
-     *  image would otherwise show through here (see class javadoc on why there's a single shared image
-     *  for the whole window rather than per-panel art). */
-    private static class SidebarPanel extends JPanel {
-
-        SidebarPanel() {
-            setOpaque(true);
-        }
-
-        @Override
-        protected void paintComponent(Graphics g) {
-            Graphics2D g2 = (Graphics2D) g.create();
-            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-
-            int w = getWidth();
-            int h = getHeight();
-            g2.setPaint(new LinearGradientPaint(0, 0, 0, h, new float[] {0F, 1F}, new Color[] {SIDEBAR_TOP, SIDEBAR_BOTTOM}));
-            g2.fillRect(0, 0, w, h);
-
-            g2.setPaint(
-                new RadialGradientPaint(
-                    w * 0.2F,
-                    0F,
-                    w * 0.6F,
-                    new float[] {0F, 1F},
-                    new Color[] {new Color(PURPLE_DEEP.getRed(), PURPLE_DEEP.getGreen(), PURPLE_DEEP.getBlue(), 70), new Color(0, 0, 0, 0)}));
-            g2.fillRect(0, 0, w, h);
-
-            g2.setColor(new Color(GOLD.getRed(), GOLD.getGreen(), GOLD.getBlue(), 46));
-            g2.drawLine(w - 1, 0, w - 1, h);
-
-            g2.dispose();
-        }
-    }
-
-    /** The sidebar logo - zooms in slightly while the mouse is over it, same "draw the image slightly
-     *  larger than the component's own bounds on hover" technique used elsewhere in this file (see
-     *  ImageButton's hover zoom in an earlier revision). Drawn at a fixed base size so the surrounding
-     *  GridBagLayout row never reflows on hover; only the painted image grows. */
-    private static class HoverLogo extends JComponent {
-
-        private static final float MAX_SCALE = 1.2F;
-        private static final float SCALE_STEP = 0.025F;
-        private static final int TICK_MS = 15;
-
-        private final Image source;
-        private final int baseWidth;
-        private final int baseHeight;
-        private float scale = 1F;
-        private float targetScale = 1F;
-        private Timer animTimer;
-
-        HoverLogo(Image source, int baseWidth) {
-            this.source = source;
-            this.baseWidth = baseWidth;
-            this.baseHeight = Math.round(baseWidth * (source.getHeight(null) / (float) source.getWidth(null)));
-
-            // The component's own size reserves room for the FULL zoomed footprint (not just the resting
-            // size) - Swing clips each child's painting to its own bounds, so without this margin the
-            // zoomed-in image would get cropped right at the component's edge instead of growing freely
-            // (see player feedback). The resting-state image is simply centered within that padded box.
-            setPreferredSize(new Dimension(Math.round(this.baseWidth * MAX_SCALE), Math.round(this.baseHeight * MAX_SCALE)));
-            setOpaque(false);
-            setCursor(java.awt.Cursor.getPredefinedCursor(java.awt.Cursor.HAND_CURSOR));
-            addMouseListener(new MouseAdapter() {
-
-                @Override
-                public void mouseEntered(MouseEvent e) {
-                    animateTo(MAX_SCALE);
+        void start(java.util.function.BiConsumer<Boolean, Integer> onResult) {
+            running = true;
+            thread = new Thread(() -> {
+                while (running) {
+                    pingOnce(onResult);
+                    try {
+                        Thread.sleep(PING_INTERVAL_MS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
                 }
-
-                @Override
-                public void mouseExited(MouseEvent e) {
-                    animateTo(1F);
-                }
-            });
+            }, "server-status-ping");
+            thread.setDaemon(true);
+            thread.start();
         }
 
-        /** Eases scale towards the target a little each tick instead of jumping straight there - a
-         *  smooth grow/shrink ("fondu") rather than an instant, clipped-looking snap. */
-        private void animateTo(float target) {
-            targetScale = target;
-            if (animTimer != null && animTimer.isRunning()) {
-                return;
+        void stop() {
+            running = false;
+            if (thread != null) {
+                thread.interrupt();
             }
-            animTimer = new Timer(TICK_MS, null);
-            animTimer.addActionListener(e -> {
-                if (Math.abs(scale - targetScale) <= SCALE_STEP) {
-                    scale = targetScale;
-                    ((Timer) e.getSource()).stop();
-                } else {
-                    scale += scale < targetScale ? SCALE_STEP : -SCALE_STEP;
-                }
-                repaint();
-            });
-            animTimer.start();
         }
 
-        @Override
-        protected void paintComponent(Graphics g) {
-            Graphics2D g2 = (Graphics2D) g.create();
-            g2.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+        private void pingOnce(java.util.function.BiConsumer<Boolean, Integer> onResult) {
+            String hostPort = addressSupplier.get();
+            int colon = hostPort.lastIndexOf(':');
+            String host = colon > 0 ? hostPort.substring(0, colon) : hostPort;
+            int port = colon > 0 ? parsePort(hostPort.substring(colon + 1)) : 25565;
 
-            // Drawn relative to the component's ACTUAL current bounds (not the base size) and always
-            // re-centered - GridBagLayout stretches this row horizontally like every other sidebar row
-            // (see buildSidebar), so assuming the component stayed at its base width previously left the
-            // logo drawn flush-left instead of centered (see player feedback screenshot).
-            int drawW = Math.round(baseWidth * scale);
-            int drawH = Math.round(baseHeight * scale);
-            int x = (getWidth() - drawW) / 2;
-            int y = (getHeight() - drawH) / 2;
-            g2.drawImage(source, x, y, drawW, drawH, null);
+            try (Socket socket = new Socket()) {
+                socket.connect(new InetSocketAddress(host, port), SOCKET_TIMEOUT_MS);
+                socket.setSoTimeout(SOCKET_TIMEOUT_MS);
+                DataOutputStream out = new DataOutputStream(socket.getOutputStream());
+                DataInputStream in = new DataInputStream(socket.getInputStream());
 
-            g2.dispose();
-        }
-    }
+                ByteArrayOutputStream handshake = new ByteArrayOutputStream();
+                writeVarInt(handshake, 0x00);
+                writeVarInt(handshake, 47);
+                writeString(handshake, host);
+                handshake.write((port >> 8) & 0xFF);
+                handshake.write(port & 0xFF);
+                writeVarInt(handshake, 1);
+                writePacket(out, handshake.toByteArray());
 
-    /** Rounded translucent box behind the avatar icon + pseudo text field. */
-    private static class PseudoFieldPanel extends JPanel {
+                ByteArrayOutputStream statusRequest = new ByteArrayOutputStream();
+                writeVarInt(statusRequest, 0x00);
+                writePacket(out, statusRequest.toByteArray());
 
-        PseudoFieldPanel() {
-            setOpaque(false);
-        }
+                readVarInt(in);
+                readVarInt(in);
+                int jsonLength = readVarInt(in);
+                byte[] jsonBytes = new byte[jsonLength];
+                in.readFully(jsonBytes);
+                String json = new String(jsonBytes, StandardCharsets.UTF_8);
 
-        @Override
-        protected void paintComponent(Graphics g) {
-            Graphics2D g2 = (Graphics2D) g.create();
-            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-            g2.setColor(new Color(255, 255, 255, 13));
-            g2.fillRoundRect(0, 0, getWidth(), getHeight(), 10, 10);
-            g2.setColor(new Color(255, 255, 255, 20));
-            g2.drawRoundRect(0, 0, getWidth() - 1, getHeight() - 1, 10, 10);
-            g2.dispose();
-            super.paintComponent(g);
-        }
-    }
-
-    /** Small circular person-silhouette glyph next to the pseudo field - stands in for a real skin-based
-     *  avatar (offline-mode UUIDs don't map to a real Mojang skin, same reasoning as the old AvatarLabel
-     *  it replaces). */
-    private static class AvatarIcon extends JComponent {
-
-        AvatarIcon() {
-            setPreferredSize(new Dimension(27, 27));
-            setMaximumSize(getPreferredSize());
-            setOpaque(false);
-        }
-
-        @Override
-        protected void paintComponent(Graphics g) {
-            Graphics2D g2 = (Graphics2D) g.create();
-            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-
-            int d = Math.min(getWidth(), getHeight());
-            g2.setPaint(new LinearGradientPaint(0, 0, d * 0.7F, d * 0.7F, new float[] {0F, 1F}, new Color[] {PURPLE_DEEP, PURPLE_DARK}));
-            g2.fillOval(0, 0, d - 1, d - 1);
-            g2.setColor(new Color(GOLD.getRed(), GOLD.getGreen(), GOLD.getBlue(), 130));
-            g2.drawOval(0, 0, d - 1, d - 1);
-
-            g2.setColor(GOLD);
-            g2.setStroke(new BasicStroke(1.6F));
-            float headD = d * 0.32F;
-            g2.draw(new Ellipse2D.Float(d / 2F - headD / 2F, d * 0.24F, headD, headD));
-            java.awt.geom.Arc2D.Float body =
-                new java.awt.geom.Arc2D.Float(d * 0.18F, d * 0.52F, d * 0.64F, d * 0.64F, 20, 140, java.awt.geom.Arc2D.OPEN);
-            g2.draw(body);
-
-            g2.dispose();
-        }
-    }
-
-    /** The Jouer button, redesigned to match the reference DA instead of the old flat button_play.png
-     *  artwork - a dark violet gradient fill with a gold border/glow, since a light gold surface (closer
-     *  to the reference's own button) reads poorly with white text and would need per-pixel text-shadow
-     *  tricks to stay legible; this keeps the same gold+violet vocabulary while staying simple to paint. */
-    private static class PlayButton extends JButton {
-
-        private boolean hovered;
-
-        PlayButton(String text) {
-            super(text);
-            setFont(new Font("Segoe UI", Font.BOLD, 15));
-            setForeground(Color.WHITE);
-            setFocusPainted(false);
-            setBorderPainted(false);
-            setContentAreaFilled(false);
-            setPreferredSize(new Dimension(SIDEBAR_CONTENT_WIDTH, 52));
-            setMaximumSize(getPreferredSize());
-            setCursor(java.awt.Cursor.getPredefinedCursor(java.awt.Cursor.HAND_CURSOR));
-            addMouseListener(new MouseAdapter() {
-
-                @Override
-                public void mouseEntered(MouseEvent e) {
-                    hovered = true;
-                    repaint();
-                }
-
-                @Override
-                public void mouseExited(MouseEvent e) {
-                    hovered = false;
-                    repaint();
-                }
-            });
-        }
-
-        @Override
-        protected void paintComponent(Graphics g) {
-            Graphics2D g2 = (Graphics2D) g.create();
-            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-
-            int w = getWidth();
-            int h = getHeight();
-            g2.setPaint(new LinearGradientPaint(0, 0, w * 0.7F, h, new float[] {0F, 1F}, new Color[] {PURPLE_DEEP, PURPLE_DARK}));
-            g2.fillRoundRect(0, 0, w - 1, h - 1, 12, 12);
-            g2.setColor(hovered ? GOLD : new Color(GOLD.getRed(), GOLD.getGreen(), GOLD.getBlue(), 140));
-            g2.setStroke(new BasicStroke(1.3F));
-            g2.drawRoundRect(0, 0, w - 1, h - 1, 12, 12);
-
-            java.awt.geom.Path2D.Float triangle = new java.awt.geom.Path2D.Float();
-            float tx = w / 2F - 42F;
-            float ty = h / 2F;
-            triangle.moveTo(tx, ty - 7);
-            triangle.lineTo(tx, ty + 7);
-            triangle.lineTo(tx + 11, ty);
-            triangle.closePath();
-            g2.setColor(GOLD);
-            g2.fill(triangle);
-
-            g2.setFont(getFont());
-            g2.setColor(getForeground());
-            var metrics = g2.getFontMetrics();
-            int textX = w / 2 - metrics.stringWidth(getText()) / 2 + 10;
-            int textY = (h - metrics.getHeight()) / 2 + metrics.getAscent();
-            g2.drawString(getText(), textX, textY);
-
-            g2.dispose();
-        }
-    }
-
-    /** Flat icon button used in the sidebar's icon row (currently just the "open install folder"
-     *  shortcut) - same visual language as {@link WindowControlButton}/{@link SoundButton} (a hand-drawn
-     *  glyph on a subtle rounded tile) rather than another bundled image asset. */
-    private static class SidebarIconButton extends JButton {
-
-        enum Glyph { FOLDER }
-
-        private final Glyph glyph;
-        private boolean hovered;
-
-        SidebarIconButton(Glyph glyph) {
-            this.glyph = glyph;
-            setPreferredSize(new Dimension(52, 52));
-            // JButton's default maximumSize is effectively unbounded, so without capping it explicitly
-            // BoxLayout.X_AXIS (in buildIconRow) was splitting the row's leftover width between this
-            // button AND the trailing glue instead of giving it all to the glue - stretching the button
-            // (and its drawn folder shape) noticeably wider than tall (see player feedback: "étiré").
-            setMaximumSize(getPreferredSize());
-            setContentAreaFilled(false);
-            setBorderPainted(false);
-            setFocusPainted(false);
-            setCursor(java.awt.Cursor.getPredefinedCursor(java.awt.Cursor.HAND_CURSOR));
-            addMouseListener(new MouseAdapter() {
-
-                @Override
-                public void mouseEntered(MouseEvent e) {
-                    hovered = true;
-                    repaint();
-                }
-
-                @Override
-                public void mouseExited(MouseEvent e) {
-                    hovered = false;
-                    repaint();
-                }
-            });
-        }
-
-        @Override
-        protected void paintComponent(Graphics g) {
-            Graphics2D g2 = (Graphics2D) g.create();
-            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-
-            int w = getWidth();
-            int h = getHeight();
-            g2.setColor(new Color(255, 255, 255, hovered ? 20 : 13));
-            g2.fillRoundRect(0, 0, w - 1, h - 1, 10, 10);
-            g2.setColor(new Color(255, 255, 255, 20));
-            g2.drawRoundRect(0, 0, w - 1, h - 1, 10, 10);
-
-            if (glyph == Glyph.FOLDER) {
-                // Same visual language as PlayButton - a solid violet/gold shape rather than a thin
-                // outline glyph, so this reads as belonging to the same DA (see player feedback asking
-                // for "a real folder icon, same colours as the Jouer button").
-                float left = w * 0.08F;
-                float right = w * 0.92F;
-                float bodyTop = h * 0.3F;
-                float bottom = h * 0.84F;
-                float tabTop = h * 0.16F;
-
-                java.awt.geom.Path2D.Float folder = new java.awt.geom.Path2D.Float();
-                folder.moveTo(left, tabTop);
-                folder.lineTo(left + (right - left) * 0.28F, tabTop);
-                folder.lineTo(left + (right - left) * 0.42F, bodyTop);
-                folder.lineTo(right, bodyTop);
-                folder.lineTo(right, bottom);
-                folder.lineTo(left, bottom);
-                folder.closePath();
-
-                g2.setPaint(
-                    new LinearGradientPaint(
-                        0,
-                        bodyTop,
-                        0,
-                        bottom,
-                        new float[] {0F, 1F},
-                        new Color[] {hovered ? GOLD_DIM : PURPLE_DEEP, PURPLE_DARK}));
-                g2.fill(folder);
-                g2.setColor(hovered ? GOLD : new Color(GOLD.getRed(), GOLD.getGreen(), GOLD.getBlue(), 150));
-                g2.setStroke(new BasicStroke(1.4F));
-                g2.draw(folder);
+                Matcher m = Pattern.compile("\"online\"\\s*:\\s*(\\d+)").matcher(json);
+                int online = m.find() ? Integer.parseInt(m.group(1)) : 0;
+                onResult.accept(true, online);
+            } catch (Exception e) {
+                onResult.accept(false, 0);
             }
-
-            g2.dispose();
-        }
-    }
-
-    /** Small rounded pill in the art panel's top bar - a live-status dot plus the server name, standing
-     *  in for a server switcher since FuryMc only has the one server. */
-    private static class ServerPill extends JComponent {
-
-        private static final Color DOT_COLOR = new Color(0x6F, 0xE0, 0x8A);
-
-        private final String text;
-        private float dotAlpha = 1F;
-        private boolean fadingOut = true;
-
-        ServerPill(String text) {
-            this.text = text;
-            setFont(new Font("Segoe UI", Font.BOLD, 12));
-            setOpaque(false);
-
-            // Gentle breathing pulse rather than a hard on/off blink - a live-status indicator, not an
-            // alert, so it shouldn't read as urgent.
-            Timer pulse = new Timer(40, e -> {
-                dotAlpha += fadingOut ? -0.03F : 0.03F;
-                if (dotAlpha <= 0.35F) {
-                    dotAlpha = 0.35F;
-                    fadingOut = false;
-                } else if (dotAlpha >= 1F) {
-                    dotAlpha = 1F;
-                    fadingOut = true;
-                }
-                repaint();
-            });
-            pulse.start();
         }
 
-        @Override
-        public Dimension getPreferredSize() {
-            Graphics2D g2 = (Graphics2D) getGraphics();
-            int textWidth = g2 != null ? g2.getFontMetrics(getFont()).stringWidth(text)
-                : text.length() * 8;
-            return new Dimension(textWidth + 44, 30);
-        }
-
-        @Override
-        protected void paintComponent(Graphics g) {
-            Graphics2D g2 = (Graphics2D) g.create();
-            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-
-            int w = getWidth();
-            int h = getHeight();
-            g2.setColor(new Color(10, 9, 13, 165));
-            g2.fillRoundRect(0, 0, w - 1, h - 1, h, h);
-            g2.setColor(new Color(GOLD.getRed(), GOLD.getGreen(), GOLD.getBlue(), 46));
-            g2.drawRoundRect(0, 0, w - 1, h - 1, h, h);
-
-            g2.setColor(
-                new Color(DOT_COLOR.getRed(), DOT_COLOR.getGreen(), DOT_COLOR.getBlue(), Math.round(255 * dotAlpha)));
-            g2.fillOval(14, h / 2 - 3, 7, 7);
-
-            g2.setFont(getFont());
-            g2.setColor(Color.WHITE);
-            var metrics = g2.getFontMetrics();
-            int textY = (h - metrics.getHeight()) / 2 + metrics.getAscent();
-            g2.drawString(text, 28, textY);
-
-            g2.dispose();
-        }
-    }
-
-    /** Companion pill to {@link ServerPill}, gold-on-violet - reserved for the community Discord link
-     *  once one exists (see the TODO where this is instantiated). */
-    private static class DiscordPill extends JComponent {
-
-        private boolean hovered;
-
-        DiscordPill() {
-            setFont(new Font("Segoe UI", Font.BOLD, 11));
-            setOpaque(false);
-            setPreferredSize(new Dimension(96, 28));
-            setCursor(java.awt.Cursor.getPredefinedCursor(java.awt.Cursor.HAND_CURSOR));
-            addMouseListener(new MouseAdapter() {
-
-                @Override
-                public void mouseEntered(MouseEvent e) {
-                    hovered = true;
-                    repaint();
-                }
-
-                @Override
-                public void mouseExited(MouseEvent e) {
-                    hovered = false;
-                    repaint();
-                }
-            });
-        }
-
-        @Override
-        protected void paintComponent(Graphics g) {
-            Graphics2D g2 = (Graphics2D) g.create();
-            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-
-            int w = getWidth();
-            int h = getHeight();
-            Color top = hovered ? GOLD_DIM : PURPLE_DEEP;
-            g2.setPaint(new LinearGradientPaint(0, 0, w, h, new float[] {0F, 1F}, new Color[] {top, PURPLE_DARK}));
-            g2.fillRoundRect(0, 0, w - 1, h - 1, h, h);
-            g2.setColor(hovered ? GOLD : new Color(GOLD.getRed(), GOLD.getGreen(), GOLD.getBlue(), 110));
-            g2.drawRoundRect(0, 0, w - 1, h - 1, h, h);
-
-            g2.setFont(getFont());
-            g2.setColor(Color.WHITE);
-            var metrics = g2.getFontMetrics();
-            String text = "DISCORD";
-            int textX = (w - metrics.stringWidth(text)) / 2;
-            int textY = (h - metrics.getHeight()) / 2 + metrics.getAscent();
-            g2.drawString(text, textX, textY);
-
-            g2.dispose();
-        }
-    }
-
-    /** Right-hand panel of the main card - non-opaque so RootPanel's shared background image shows
-     *  through (see class javadoc), with its own dark gradient overlay drawn on top for text contrast,
-     *  matching the reference DA's dimmed art treatment. */
-    private static class ArtPanel extends JPanel {
-
-        ArtPanel() {
-            setOpaque(false);
-        }
-
-        @Override
-        protected void paintComponent(Graphics g) {
-            super.paintComponent(g);
-            Graphics2D g2 = (Graphics2D) g.create();
-            int h = getHeight();
-            g2.setPaint(
-                new LinearGradientPaint(
-                    0,
-                    0,
-                    0,
-                    h,
-                    new float[] {0F, 0.3F, 1F},
-                    new Color[] {new Color(8, 6, 10, 140), new Color(8, 6, 10, 90), new Color(8, 6, 10, 185)}));
-            g2.fillRect(0, 0, getWidth(), h);
-            g2.dispose();
-        }
-    }
-
-    /** One "Astuces" card in the art panel - icon tile, title, description, with a border/background
-     *  hover state (see the reference DA request for this specifically). */
-    private static class TipCard extends JPanel {
-
-        enum Glyph { BOX, STAR, CLOCK }
-
-        private final Glyph glyph;
-        private boolean hovered;
-
-        TipCard(Glyph glyph, String title, String description) {
-            this.glyph = glyph;
-            setOpaque(false);
-            setLayout(new BorderLayout(TIP_ICON_GAP, 0));
-            setBorder(BorderFactory.createEmptyBorder(14, TIP_CARD_PAD_H / 2, 14, TIP_CARD_PAD_H / 2));
-            setMaximumSize(new Dimension(Integer.MAX_VALUE, 96));
-            setAlignmentX(Component.LEFT_ALIGNMENT);
-
-            IconTile tile = new IconTile();
-            add(tile, BorderLayout.WEST);
-
-            JPanel text = new JPanel();
-            text.setOpaque(false);
-            text.setLayout(new BoxLayout(text, BoxLayout.Y_AXIS));
-
-            JLabel titleLabel = new JLabel(title);
-            titleLabel.setFont(new Font("Segoe UI", Font.BOLD, 14));
-            titleLabel.setForeground(Color.WHITE);
-            titleLabel.setAlignmentX(Component.LEFT_ALIGNMENT);
-            text.add(titleLabel);
-            text.add(Box.createVerticalStrut(4));
-
-            // A JTextArea (not a JLabel with a fixed-pixel-width HTML <div>) reflows to whatever width
-            // it's given - the HTML approach previously here hardcoded a width guess that didn't match
-            // the real available space and clipped the last few words. setSize() up front (rather than
-            // leaving it to normal layout) is the standard trick to make a wrap-enabled JTextArea report
-            // a correctly wrapped preferred height inside a BoxLayout - safe here since the window (and
-            // therefore this exact width) never changes at runtime.
-            JTextArea descLabel = new JTextArea(description);
-            descLabel.setLineWrap(true);
-            descLabel.setWrapStyleWord(true);
-            descLabel.setEditable(false);
-            descLabel.setFocusable(false);
-            descLabel.setOpaque(false);
-            descLabel.setBorder(null);
-            descLabel.setFont(new Font("Segoe UI", Font.PLAIN, 12));
-            descLabel.setForeground(INK_DIM);
-            descLabel.setAlignmentX(Component.LEFT_ALIGNMENT);
-            descLabel.setSize(new Dimension(TIP_TEXT_WIDTH, Short.MAX_VALUE));
-            text.add(descLabel);
-
-            add(text, BorderLayout.CENTER);
-
-            // Swing dispatches a mouse event to the single deepest component under the cursor, not to
-            // every ancestor - a listener on the card alone only fires while the mouse is over its own
-            // uncovered padding, going dead the moment it crosses onto the icon tile or the text (which
-            // together cover most of the card's area, see player feedback: "hover doesn't work over
-            // certain zones"). Attaching the same listener to every child closes those dead zones.
-            MouseAdapter hoverListener = new MouseAdapter() {
-
-                @Override
-                public void mouseEntered(MouseEvent e) {
-                    hovered = true;
-                    tile.setHovered(true);
-                    repaint();
-                }
-
-                @Override
-                public void mouseExited(MouseEvent e) {
-                    hovered = false;
-                    tile.setHovered(false);
-                    repaint();
-                }
-            };
-            addMouseListener(hoverListener);
-            tile.addMouseListener(hoverListener);
-            text.addMouseListener(hoverListener);
-            titleLabel.addMouseListener(hoverListener);
-            descLabel.addMouseListener(hoverListener);
-        }
-
-        @Override
-        protected void paintComponent(Graphics g) {
-            Graphics2D g2 = (Graphics2D) g.create();
-            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-
-            g2.setColor(new Color(12, 10, 16, hovered ? 216 : 173));
-            g2.fillRoundRect(0, 0, getWidth() - 1, getHeight() - 1, 14, 14);
-            g2.setColor(hovered ? new Color(GOLD.getRed(), GOLD.getGreen(), GOLD.getBlue(), 140)
-                : new Color(GOLD.getRed(), GOLD.getGreen(), GOLD.getBlue(), 46));
-            g2.drawRoundRect(0, 0, getWidth() - 1, getHeight() - 1, 14, 14);
-
-            g2.dispose();
-        }
-
-        /** Small gradient tile with a simple hand-drawn glyph, on the left of each tip card. */
-        private class IconTile extends JComponent {
-
-            private boolean hovered;
-
-            IconTile() {
-                setPreferredSize(new Dimension(TIP_ICON_WIDTH, TIP_ICON_WIDTH));
-                setOpaque(false);
+        private static int parsePort(String s) {
+            try {
+                return Integer.parseInt(s.trim());
+            } catch (NumberFormatException e) {
+                return 25565;
             }
+        }
 
-            void setHovered(boolean hovered) {
-                this.hovered = hovered;
-                repaint();
-            }
-
-            @Override
-            protected void paintComponent(Graphics g) {
-                Graphics2D g2 = (Graphics2D) g.create();
-                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-
-                int w = getWidth();
-                int h = getHeight();
-                Color from = hovered ? GOLD_DIM : PURPLE_DEEP;
-                g2.setPaint(new LinearGradientPaint(0, 0, w, h, new float[] {0F, 1F}, new Color[] {from, PURPLE_DARK}));
-                g2.fillRoundRect(0, 0, w - 1, h - 1, 10, 10);
-
-                g2.setColor(GOLD);
-                g2.setStroke(new BasicStroke(1.7F));
-                int cx = w / 2;
-                int cy = h / 2;
-                switch (glyph) {
-                    case BOX:
-                        g2.drawRect(cx - 9, cy - 8, 18, 16);
-                        g2.drawLine(cx - 9, cy, cx + 9, cy);
-                        break;
-                    case STAR:
-                        java.awt.geom.Path2D.Float star = new java.awt.geom.Path2D.Float();
-                        for (int i = 0; i < 8; i++) {
-                            double angle = Math.PI / 4 * i - Math.PI / 2;
-                            double r = i % 2 == 0 ? 10 : 4.5;
-                            float px = (float) (cx + r * Math.cos(angle));
-                            float py = (float) (cy + r * Math.sin(angle));
-                            if (i == 0) {
-                                star.moveTo(px, py);
-                            } else {
-                                star.lineTo(px, py);
-                            }
-                        }
-                        star.closePath();
-                        g2.draw(star);
-                        break;
-                    case CLOCK:
-                        g2.drawOval(cx - 10, cy - 10, 20, 20);
-                        g2.drawLine(cx, cy, cx, cy - 6);
-                        g2.drawLine(cx, cy, cx + 5, cy + 2);
-                        break;
-                    default:
-                        break;
+        private static void writeVarInt(OutputStream out, int value) throws IOException {
+            while (true) {
+                if ((value & ~0x7F) == 0) {
+                    out.write(value);
+                    return;
                 }
-
-                g2.dispose();
+                out.write((value & 0x7F) | 0x80);
+                value >>>= 7;
             }
+        }
+
+        private static void writeString(OutputStream out, String s) throws IOException {
+            byte[] bytes = s.getBytes(StandardCharsets.UTF_8);
+            writeVarInt(out, bytes.length);
+            out.write(bytes);
+        }
+
+        private static void writePacket(DataOutputStream out, byte[] payload) throws IOException {
+            ByteArrayOutputStream framed = new ByteArrayOutputStream();
+            writeVarInt(framed, payload.length);
+            framed.write(payload);
+            out.write(framed.toByteArray());
+            out.flush();
+        }
+
+        private static int readVarInt(DataInputStream in) throws IOException {
+            int value = 0;
+            int position = 0;
+            while (true) {
+                int currentByte = in.readUnsignedByte();
+                value |= (currentByte & 0x7F) << position;
+                if ((currentByte & 0x80) == 0) {
+                    break;
+                }
+                position += 7;
+                if (position >= 32) {
+                    throw new IOException("VarInt too big");
+                }
+            }
+            return value;
         }
     }
 
@@ -1909,9 +5898,9 @@ public class FuryMcLauncher extends JFrame {
             Graphics2D g2 = (Graphics2D) g.create();
             g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
 
-            Color top = hovered ? new Color(0x83, 0x47, 0xB5) : new Color(0x5E, 0x32, 0x86);
-            Color bottom = hovered ? new Color(0x4E, 0x20, 0x78) : new Color(0x3B, 0x1A, 0x5C);
-            Color border = hovered ? GOLD : new Color(0xB8, 0x88, 0xD8);
+            Color top = hovered ? new Color(0xFF, 0x7A, 0x45) : new Color(0xB5, 0x34, 0x1C);
+            Color bottom = hovered ? new Color(0xB5, 0x34, 0x1C) : new Color(0x6E, 0x16, 0x0D);
+            Color border = hovered ? GOLD : new Color(0xE0, 0x9A, 0x6A);
 
             g2.setPaint(new java.awt.GradientPaint(0, 0, top, 0, getHeight(), bottom));
             g2.fillRoundRect(0, 0, getWidth() - 1, getHeight() - 1, 10, 10);
@@ -1930,9 +5919,14 @@ public class FuryMcLauncher extends JFrame {
 
     /** RAM allocation dialog - a dark rounded panel over a dimmed backdrop, matching the in-game
      *  Advanced Enchanting/Crafting table GUIs' look. */
+    /** Paramètres dialog - RAM slider (unchanged), plus volume + "ouvrir le dossier d'installation" moved
+     *  in here from the old wide sidebar's icon row (2026-12 DA refonte - the new main screen has no room
+     *  left for them, see MainCard). musicPlayer may be null if music failed to
+     *  start (see startBackgroundMusic) - the volume controls still work, they just have nothing to
+     *  actually apply gain to. */
     private static class SettingsDialog extends JDialog {
 
-        SettingsDialog(JFrame owner, LauncherConfig config) {
+        SettingsDialog(JFrame owner, LauncherConfig config, MusicPlayer musicPlayer, Runnable openFolderAction) {
             super(owner, "Paramètres", true);
             setUndecorated(true);
             // Deliberately no setBackground(alpha=0) here (unlike the alpha-less setShape-only pattern
@@ -1944,7 +5938,7 @@ public class FuryMcLauncher extends JFrame {
 
             RoundedPanel content = new RoundedPanel();
             content.setLayout(new GridBagLayout());
-            content.setPreferredSize(new Dimension(480, 320));
+            content.setPreferredSize(new Dimension(480, 420));
             setContentPane(content);
 
             GridBagConstraints gbc = new GridBagConstraints();
@@ -1952,28 +5946,19 @@ public class FuryMcLauncher extends JFrame {
             gbc.fill = GridBagConstraints.HORIZONTAL;
             gbc.insets = new Insets(6, 32, 6, 32);
 
-            JLabel titleLabel = new JLabel("PARAMÈTRE");
+            JLabel titleLabel = new JLabel("PARAMÈTRES");
             titleLabel.setHorizontalAlignment(SwingConstants.CENTER);
-            titleLabel.setFont(new Font("Segoe UI", Font.BOLD, 24));
+            titleLabel.setFont(new Font("Segoe UI", Font.BOLD, 22));
             titleLabel.setForeground(Color.WHITE);
             gbc.gridy = 0;
-            gbc.insets = new Insets(30, 32, 14, 32);
+            gbc.insets = new Insets(26, 32, 18, 32);
             content.add(titleLabel, gbc);
 
-            JLabel descLabel = new JLabel(
-                "<html><div style='text-align:center;'>Envie d'allouer plus de mémoire à votre jeu ?<br>Il vous suffit d'utiliser la barre ci-dessous.</div></html>");
-            descLabel.setHorizontalAlignment(SwingConstants.CENTER);
-            descLabel.setFont(new Font("Segoe UI", Font.PLAIN, 13));
-            descLabel.setForeground(new Color(0xB0, 0xB0, 0xB0));
-            gbc.gridy = 1;
-            gbc.insets = new Insets(0, 32, 26, 32);
-            content.add(descLabel, gbc);
-
             JLabel ramLabel = new JLabel();
-            ramLabel.setFont(new Font("Segoe UI", Font.BOLD, 14));
+            ramLabel.setFont(new Font("Segoe UI", Font.BOLD, 13));
             ramLabel.setForeground(Color.WHITE);
-            gbc.gridy = 2;
-            gbc.insets = new Insets(0, 32, 8, 32);
+            gbc.gridy = 1;
+            gbc.insets = new Insets(0, 32, 6, 32);
             content.add(ramLabel, gbc);
 
             int initialRamMb = config.getRamMb();
@@ -1983,9 +5968,62 @@ public class FuryMcLauncher extends JFrame {
                 initialRamMb / 512);
             updateRamLabel(ramLabel, ramSlider.getValue() * 512);
             ramSlider.setOnChange(value -> updateRamLabel(ramLabel, value * 512));
-            gbc.gridy = 3;
-            gbc.insets = new Insets(0, 32, 30, 32);
+            gbc.gridy = 2;
+            gbc.insets = new Insets(0, 32, 22, 32);
             content.add(ramSlider, gbc);
+
+            JLabel volumeLabel = new JLabel("VOLUME DE LA MUSIQUE");
+            volumeLabel.setFont(new Font("Segoe UI", Font.BOLD, 11));
+            volumeLabel.setForeground(INK_DIM);
+            gbc.gridy = 3;
+            gbc.insets = new Insets(0, 32, 8, 32);
+            content.add(volumeLabel, gbc);
+
+            JPanel soundRow = new JPanel();
+            soundRow.setOpaque(false);
+            soundRow.setLayout(new BoxLayout(soundRow, BoxLayout.X_AXIS));
+            float initialVolume = config.getMusicVolume();
+            float[] lastNonZero = {initialVolume > 0F ? initialVolume : 0.7F};
+
+            SoundButton soundButton = new SoundButton();
+            soundButton.setMuted(initialVolume <= 0.0001F);
+            VolumeBar volumeBar = new VolumeBar(initialVolume);
+
+            java.util.function.BiConsumer<Float, Boolean> applyVolume = (volume, persist) -> {
+                float v = Math.max(0F, Math.min(1F, volume));
+                if (v > 0F) {
+                    lastNonZero[0] = v;
+                }
+                if (musicPlayer != null) {
+                    musicPlayer.setVolume(v);
+                }
+                soundButton.setMuted(v <= 0.0001F);
+                volumeBar.setValue(v);
+                if (persist) {
+                    config.setMusicVolume(v);
+                    config.save();
+                }
+            };
+            soundButton.addActionListener(e -> {
+                float current = config.getMusicVolume();
+                float next = current > 0.0001F ? 0F : lastNonZero[0];
+                applyVolume.accept(next, true);
+            });
+            volumeBar.onDrag = v -> applyVolume.accept(v, false);
+            volumeBar.onCommit = v -> applyVolume.accept(v, true);
+
+            soundRow.add(soundButton);
+            soundRow.add(volumeBar);
+            gbc.gridy = 4;
+            gbc.insets = new Insets(0, 32, 22, 32);
+            content.add(soundRow, gbc);
+
+            JButton folderButton = new SolidButton("Ouvrir le dossier d'installation", new Color(0x3A, 0x38, 0x40));
+            folderButton.setPreferredSize(new Dimension(416, 40));
+            folderButton.addActionListener(e -> openFolderAction.run());
+            gbc.gridy = 5;
+            gbc.insets = new Insets(0, 32, 22, 32);
+            content.add(folderButton, gbc);
 
             JPanel buttonRow = new JPanel(new java.awt.GridLayout(1, 2, 14, 0));
             buttonRow.setOpaque(false);
@@ -1999,8 +6037,8 @@ public class FuryMcLauncher extends JFrame {
             backButton.addActionListener(e -> dispose());
             buttonRow.add(saveButton);
             buttonRow.add(backButton);
-            gbc.gridy = 4;
-            gbc.insets = new Insets(0, 32, 30, 32);
+            gbc.gridy = 6;
+            gbc.insets = new Insets(0, 32, 28, 32);
             content.add(buttonRow, gbc);
 
             pack();
@@ -2116,7 +6154,7 @@ public class FuryMcLauncher extends JFrame {
 
             g2.setStroke(new BasicStroke(3F));
             g2.setPaint(
-                new java.awt.GradientPaint(0, 0, GOLD, getWidth(), getHeight(), new Color(0x5E, 0x32, 0x86)));
+                new java.awt.GradientPaint(0, 0, GOLD, getWidth(), getHeight(), EMBER_DEEP));
             g2.draw(
                 new RoundRectangle2D.Double(1.5, 1.5, getWidth() - 3, getHeight() - 3, CORNER_RADIUS, CORNER_RADIUS));
             g2.dispose();

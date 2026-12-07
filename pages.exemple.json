@@ -1,0 +1,107 @@
+{
+  "_aide": [
+    "EXEMPLE : tout ce contenu est inventé pour montrer le format. Remplace-le avant de le publier sous le nom pages.json.",
+    "links : adresses ouvertes par les boutons Discord / Site Web / Boutique.",
+    "news : la plus récente en premier. Les 4 premières sont affichées, la toute première en grand (avec son image).",
+    "  Champs : date (AAAA-MM-JJ), tag, title, text (\\n = retour à la ligne), image (adresse https d'un PNG ou JPG), url.",
+    "shop : les 6 premiers articles sont affichés. Champs : name, price, text, icon, tag, url (sinon links.shop).",
+    "  icon : award, key, gift, star, zap, package, shield, heart, users, flag, calendar, bell, chat ou bag.",
+    "discord : text (présentation du serveur) et highlights (jusqu'à 3 encarts : icon, title, text).",
+    "Le nom du serveur, son icône et les compteurs viennent de Discord, à partir du lien links.discord."
+  ],
+  "links": {
+    "discord": "https://discord.gg/TON-INVITATION",
+    "site": "https://www.furymc.example",
+    "shop": "https://boutique.furymc.example"
+  },
+  "news": [
+    {
+      "date": "2026-12-05",
+      "tag": "Mise à jour",
+      "title": "Les grades Admin, Responsable et Modérateur arrivent",
+      "text": "La version 1.3.124 met en place le nouveau système de grades du staff. Chaque rôle a désormais ses permissions et son préfixe en jeu, pour savoir d'un coup d'œil à qui s'adresser.\nLe lancement se fait comme d'habitude : clique sur Jouer, la mise à jour se télécharge toute seule.",
+      "image": "https://raw.githubusercontent.com/GiroudGoaT/furymc-launcher/main/src/main/resources/background.png",
+      "url": "https://www.furymc.example/actus/grades"
+    },
+    {
+      "date": "2026-11-28",
+      "tag": "Événement",
+      "title": "Siège de la Forteresse ce samedi à 21 h",
+      "text": "Trois factions, une seule forteresse. Récompenses pour les défenseurs comme pour les assaillants.",
+      "url": "https://www.furymc.example/actus/siege"
+    },
+    {
+      "date": "2026-11-20",
+      "tag": "Serveur",
+      "title": "Maintenance terminée",
+      "text": "Le serveur est de retour, avec un spawn retravaillé et moins de latence pendant les raids."
+    },
+    {
+      "date": "2026-11-12",
+      "tag": "Communauté",
+      "title": "Recrutement du staff ouvert",
+      "text": "Les candidatures se font sur le Discord, dans le salon dédié.",
+      "url": "https://discord.gg/TON-INVITATION"
+    }
+  ],
+  "shop": [
+    {
+      "name": "Grade Braise",
+      "price": "4,99 €",
+      "text": "Préfixe en jeu, 2 homes supplémentaires et accès au /craft.",
+      "icon": "award"
+    },
+    {
+      "name": "Grade Démon",
+      "price": "9,99 €",
+      "text": "Tous les avantages Braise, plus le /fly au spawn et un kit hebdomadaire.",
+      "icon": "shield",
+      "tag": "Populaire"
+    },
+    {
+      "name": "Grade Seigneur",
+      "price": "19,99 €",
+      "text": "Le grade ultime : kit quotidien, file prioritaire et particules exclusives.",
+      "icon": "star"
+    },
+    {
+      "name": "Clé Infernale",
+      "price": "1,99 €",
+      "text": "Ouvre une caisse au spawn : équipements, spawners et cosmétiques.",
+      "icon": "key"
+    },
+    {
+      "name": "Pack de 5 clés",
+      "price": "7,99 €",
+      "text": "Cinq clés infernales pour le prix de quatre.",
+      "icon": "package",
+      "tag": "-20 %"
+    },
+    {
+      "name": "Booster de faction",
+      "price": "3,49 €",
+      "text": "Double l'expérience de toute ta faction pendant 2 heures.",
+      "icon": "zap"
+    }
+  ],
+  "discord": {
+    "text": "Annonces, entraide, recrutement de factions et événements : tout se passe sur le Discord. Relie ton compte pour récupérer ton grade et être prévenu avant chaque raid.",
+    "highlights": [
+      {
+        "icon": "bell",
+        "title": "Annonces en direct",
+        "text": "Mises à jour, maintenances et événements, avant tout le monde."
+      },
+      {
+        "icon": "users",
+        "title": "Recrutement de factions",
+        "text": "Trouve une faction ou des recrues dans les salons dédiés."
+      },
+      {
+        "icon": "shield",
+        "title": "Support du staff",
+        "text": "Un souci en jeu ? Ouvre un ticket, un modérateur te répond."
+      }
+    ]
+  }
+}

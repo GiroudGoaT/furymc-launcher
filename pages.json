@@ -1,0 +1,23 @@
+{
+  "_aide": [
+    "Contenu des pages Actualités, Boutique et Discord du launcher. Tous les champs sont facultatifs.",
+    "links : adresses ouvertes par les boutons Discord / Site Web / Boutique (laisser \"\" tant qu'il n'y en a pas).",
+    "news : liste d'actualités, la plus récente en premier. Les 4 premières sont affichées, la toute première en grand.",
+    "  Champs : date (AAAA-MM-JJ), tag, title, text, image (adresse https d'un PNG ou JPG), url (lien « Lire la suite »).",
+    "shop : liste d'articles, les 6 premiers sont affichés. Champs : name, price, text, icon, tag, url.",
+    "  icon : award, key, gift, star, zap, package, shield, heart, users, flag, calendar, bell, chat ou bag.",
+    "discord : text (présentation du serveur) et highlights (jusqu'à 3 encarts : icon, title, text).",
+    "Voir pages.exemple.json pour un fichier rempli."
+  ],
+  "links": {
+    "discord": "",
+    "site": "",
+    "shop": ""
+  },
+  "news": [],
+  "shop": [],
+  "discord": {
+    "text": "",
+    "highlights": []
+  }
+}
