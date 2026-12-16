@@ -1,7 +1,7 @@
 {
-  "version": "1.3.133",
-  "modUrl": "https://github.com/GiroudGoaT/furymc-launcher/releases/download/v1.3.133/update.zip",
-  "modSha256": "4d16e691ab985acf84269cae69448952c52b61c534af81d5fdb1e207fed5abdd",
+  "version": "1.3.134",
+  "modUrl": "https://github.com/GiroudGoaT/furymc-launcher/releases/download/v1.3.134/update.zip",
+  "modSha256": "4282bde3b628155610f5bd5eccf0e943c3f7737d278a84a6114e9a99281259bd",
   "baseVersion": "5",
   "baseUrl": "https://github.com/GiroudGoaT/furymc-launcher/releases/download/base-v5/base.zip",
   "baseSha256": "0766a7c1fa874ac3f273ec61859112591a6d4944727a2016f655d0ba397abd3f",
