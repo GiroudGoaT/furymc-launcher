@@ -10,5 +10,9 @@
   "launcherJarSha256": "952d898c41bf0ef1334e81921db5ea71999de033db4c8ba5e24a202dd62f9c3e",
   "launcherNativeZipUrl": "https://github.com/GiroudGoaT/furymc-launcher/releases/download/launcher-v1.4.18/FuryMc-Launcher-native.zip",
   "launcherNativeZipSha256": "205e95dac680b534e8a3df6bf7201ebd5fcd42e633a6953443487073869f2f7e",
+  "modManifestUrl": "https://github.com/GiroudGoaT/furymc-launcher/releases/download/v1.3.134/mod-manifest.txt",
+  "modManifestSha256": "cce8ccd047f2d005c71b07c25e3473229cc15ed24e04470ce6be5bac4f5e34bc",
+  "baseManifestUrl": "https://github.com/GiroudGoaT/furymc-launcher/releases/download/base-v5/base-manifest.txt",
+  "baseManifestSha256": "39a0c2edf4c5f34c839bc4602a9c0244ce6d3e8b1ce4da85b6c9bdabac1b26b4",
   "serverAddress": "51.255.167.101:25565"
 }
