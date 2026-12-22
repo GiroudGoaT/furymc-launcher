@@ -86,6 +86,7 @@ import javax.swing.JComponent;
 import javax.swing.JDialog;
 import javax.swing.JFrame;
 import javax.swing.JLabel;
+import javax.swing.JLayeredPane;
 import javax.swing.JOptionPane;
 import javax.swing.JPanel;
 import javax.swing.JTextField;
@@ -98,13 +99,18 @@ import javax.swing.event.DocumentListener;
 
 /**
  * Entry point + the whole UI. Deliberately a single class - this launcher does one thing (check for
- * updates, download if needed, ask for a pseudo, launch the game) and doesn't need the ceremony of
+ * updates, download if needed, sign the player in, launch the game) and doesn't need the ceremony of
  * splitting a small Swing screen across many files.
+ *
+ * <p>
+ * Nobody plays without an account on the website: the main screen comes up under the sign-in card
+ * ({@link LoginOverlay}) until a player is signed in, and the pseudo the game is launched with is that
+ * account's - it can't be typed anymore. The calls to the site are {@link SiteAuth}'s.
  *
  * <p>
  * Two cards on a CardLayout: {@link #CARD_LOADING} (small window, shown first - only checks whether the
  * launcher app itself is outdated, see {@link #startUpdateSequence()}) and {@link #CARD_MAIN} (the frame
- * is resized up to {@link #MAIN_SIZE} at this point - pseudo, Jouer, Param&egrave;tres). The game's own
+ * is resized up to {@link #MAIN_SIZE} at this point - profile, Jouer, Param&egrave;tres). The game's own
  * files (base install + mod updates) are deliberately NOT checked here - that happens on demand when the
  * player clicks Jouer (see {@link #onPlay()}), same as most other server launchers: open fast, only pay
  * the download cost when actually starting a game.
@@ -138,7 +144,17 @@ public class FuryMcLauncher extends JFrame {
     // (1.4.4) - since SelfUpdater compares the two unconditionally on every startup, that mismatch made
     // it attempt the self-update jar-swap-and-relaunch dance on literally every single launch, not just
     // once after an actual update. Bump this alongside launcherVersion in version.json from now on.
-    private static final String LAUNCHER_VERSION = "1.4.19";
+    //
+    // 1.4.20: onPlay() now re-hashes every installed file against a published manifest (see
+    // IntegrityChecker) even when the version string already matched, instead of a fake staged delay -
+    // this is the actual code change this bump ships. Published as launcher-v1.4.20 directly from a
+    // local build without the source ever being committed - see git history (or lack of it) for this
+    // area before blindly trusting "the tag matches the code".
+    //
+    // 1.4.21: sign-in with the website account (SiteAuth, LoginOverlay) is now required to play - see
+    // connexion-site.patch's own notes. Bumped past 1.4.20 rather than reusing it since that version
+    // was already published (see above).
+    private static final String LAUNCHER_VERSION = "1.4.21";
 
     // What the Actualités / Boutique / Discord pages show, and where the three link pills lead: a small
     // file of our own next to version.json, so that publishing a news item is an edit on GitHub and not
@@ -196,6 +212,7 @@ public class FuryMcLauncher extends JFrame {
 
     private final LauncherConfig config = new LauncherConfig();
     private final UpdateManager updateManager = new UpdateManager();
+    private final IntegrityChecker integrityChecker = new IntegrityChecker();
     private final GameLauncher gameLauncher = new GameLauncher();
 
     private final CardLayout cardLayout = new CardLayout();
@@ -208,6 +225,13 @@ public class FuryMcLauncher extends JFrame {
     private PlayButton playButton;
     private JTextField pseudoField;
     private RootPanel content;
+
+    // The player's account on the website: who is signed in (null: nobody, the sign-in card is up), and
+    // the line that card opens with when there is something to say (an expired session...).
+    private final SiteAuth site = new SiteAuth(config.getSiteUrl(), "FuryMcLauncher/" + LAUNCHER_VERSION);
+    private volatile SiteAuth.Session session;
+    private volatile String signInNotice = "";
+    private LoginOverlay loginOverlay;
 
     // What the status row above the Jouer button currently shows - computed by refreshStatusRow(),
     // painted by MainCard (the row is plain painted text now, not JLabels).
@@ -266,15 +290,6 @@ public class FuryMcLauncher extends JFrame {
             @Override
             public void mousePressed(MouseEvent e) {
                 dragOrigin[0] = e.getPoint();
-                // Clicking the background is also how a player says "done" after typing a pseudo: take
-                // the keyboard away from the field (which saves it, see savePseudoField).
-                if (pseudoField != null && pseudoField.isFocusOwner()) {
-                    if (playButton.isEnabled()) {
-                        playButton.requestFocusInWindow();
-                    } else {
-                        mainCard.requestFocusInWindow();
-                    }
-                }
             }
         });
         dragHandle.addMouseMotionListener(new MouseMotionAdapter() {
@@ -421,18 +436,94 @@ public class FuryMcLauncher extends JFrame {
         }));
     }
 
-    /** Validates and persists whatever's currently typed in the pseudo field - called both when focus
-     *  leaves the field and when Entrée is pressed. Silently ignores an invalid value rather than
-     *  reverting it, since the player is very likely mid-edit (e.g. just cleared the field to retype) -
-     *  onPlay() is the real gatekeeper that refuses to launch with an invalid name. */
-    private void savePseudoField() {
-        String value = pseudoField.getText()
-            .trim();
-        if (value.isEmpty() || value.length() > 16) {
+    /** Run once at startup, off the event thread (it waits on the network): is the session kept from
+     *  last time still good? Leaves {@link #session} set if so, and otherwise {@link #signInNotice} with
+     *  what the sign-in card should open on.
+     *
+     *  <p>
+     *  A site that can't be reached is not a reason to ask for the password again: the kept session is
+     *  used as it is, and the game server - which checks it with the site anyway - has the last word. */
+    private void restoreSession() {
+        String token = config.getSessionToken();
+        if (token.isEmpty()) {
             return;
         }
-        config.setUsername(value);
+        SiteAuth.Result result = site.verify(token);
+        switch (result.status) {
+            case OK:
+                if (!SiteAuth.playable(result.session.username)) {
+                    config.clearSession();
+                    config.save();
+                    signInNotice = SiteAuth.MSG_BAD_NAME;
+                    break;
+                }
+                session = result.session;
+                config.setSession(result.session.username, result.session.uuid, token);
+                config.save();
+                break;
+            case UNREACHABLE:
+                if (!config.getUsername()
+                    .isEmpty()) {
+                    String uuid = config.getSessionUuid();
+                    session = new SiteAuth.Session(
+                        0,
+                        config.getUsername(),
+                        uuid.isEmpty() ? SiteAuth.gameUuid("", config.getUsername()) : uuid,
+                        token);
+                }
+                break;
+            default:
+                config.clearSession();
+                config.save();
+                signInNotice = result.message;
+        }
+    }
+
+    /** The sign-in card's own way out: {@code account} is who the player now is. With {@code keep}
+     *  ("Rester connecté") the session's token is written to launcher.properties for the next launch;
+     *  without, it lives as long as this window. */
+    private void signedIn(SiteAuth.Session account, boolean keep) {
+        session = account;
+        signInNotice = "";
+        config.setKeepSession(keep);
+        if (keep) {
+            config.setSession(account.username, account.uuid, account.token);
+        } else {
+            config.clearSession();
+            config.setUsername(account.username);
+        }
         config.save();
+        loginOverlay.dismiss();
+        mainCard.sessionChanged();
+        playButton.requestFocusInWindow();
+    }
+
+    /** The glyph at the end of the profile pill: back to the sign-in card. The token is cancelled on
+     *  the site too, in the background - best effort, it is forgotten here whatever the site says. */
+    private void signOut() {
+        SiteAuth.Session account = session;
+        if (account == null || !playButton.isEnabled()) {
+            // (not while Jouer is at work: the game about to start needs the session)
+            return;
+        }
+        session = null;
+        config.clearSession();
+        config.save();
+        Thread goodbye = new Thread(() -> site.logout(account.token), "furymc-logout");
+        goodbye.setDaemon(true);
+        goodbye.start();
+        mainCard.sessionChanged();
+        showSignIn();
+    }
+
+    /** Puts the sign-in card over the main screen (see {@link LoginOverlay}). */
+    private void showSignIn() {
+        if (loginOverlay == null) {
+            loginOverlay = new LoginOverlay();
+            getLayeredPane().add(loginOverlay, JLayeredPane.MODAL_LAYER);
+        }
+        loginOverlay.open(signInNotice);
+        signInNotice = "";
     }
 
     /** Opens the install directory in the OS file browser - creates it first if this is a brand new
@@ -457,15 +548,13 @@ public class FuryMcLauncher extends JFrame {
      *  (see {@link #simulateUpToDateCheck}) - otherwise the button would jump straight to "Lancement du
      *  jeu..." with no visible feedback at all, which reads as broken rather than fast. */
     private void onPlay() {
-        String username = pseudoField.getText()
-            .trim();
-        if (username.isEmpty() || username.length() > 16) {
-            setOperationStatus("Pseudo invalide (1-16 caractères)");
-            pseudoField.requestFocusInWindow();
+        SiteAuth.Session account = session;
+        if (account == null) {
+            // Nobody signed in: the sign-in card is over this button, there's no way to get here - but
+            // the game is never started without an account, whatever the way.
             return;
         }
-        config.setUsername(username);
-        config.save();
+        String username = account.username;
 
         playButton.setEnabled(false);
         playButton.setBusyLabel(BUSY_CHECKING);
@@ -493,7 +582,18 @@ public class FuryMcLauncher extends JFrame {
                         installDir,
                         manifest,
                         (percent, status) -> publish(new ProgressUpdate(percent, status)));
+                } else if (reinstallIfTampered(
+                    installDir,
+                    manifest.getBaseManifestUrl(),
+                    manifest.getBaseManifestSha256(),
+                    this::publish,
+                    () -> updateManager.downloadAndInstallBase(
+                        installDir,
+                        manifest,
+                        (percent, status) -> publish(new ProgressUpdate(percent, status))))) {
+                    updated = true;
                 }
+
                 if (updateManager.needsModUpdate(installDir, manifest)) {
                     updated = true;
                     publish(new ProgressUpdate(0, "Téléchargement de la mise à jour...", BUSY_UPDATING));
@@ -501,15 +601,26 @@ public class FuryMcLauncher extends JFrame {
                         installDir,
                         manifest,
                         (percent, status) -> publish(new ProgressUpdate(percent, status)));
+                } else if (reinstallIfTampered(
+                    installDir,
+                    manifest.getModManifestUrl(),
+                    manifest.getModManifestSha256(),
+                    this::publish,
+                    () -> updateManager.downloadAndInstallMod(
+                        installDir,
+                        manifest,
+                        (percent, status) -> publish(new ProgressUpdate(percent, status))))) {
+                    updated = true;
                 }
+
                 if (!updated) {
-                    simulateUpToDateCheck(this::publish);
+                    publish(new ProgressUpdate(100, "Jeu à jour !"));
                 }
 
                 publish(new ProgressUpdate(100, "Lancement du jeu...", BUSY_LAUNCHING));
                 // GameLauncher#launch calls cleanStaleLayout itself right before building the process -
                 // no need to also call it here.
-                gameLauncher.launch(installDir, username, config.getOrCreateUuid(), config.getRamMb());
+                gameLauncher.launch(installDir, username, account.uuid, config.getRamMb(), account.token);
                 return null;
             }
 
@@ -555,18 +666,36 @@ public class FuryMcLauncher extends JFrame {
         }.execute();
     }
 
-    /** Nothing to actually download when the install is already current - this fakes a short, visibly
-     *  staged check (rather than jumping straight from "Vérification..." to "Lancement...") so Jouer
-     *  never looks like it did nothing. Runs on the SwingWorker's background thread (see its only caller),
-     *  so the Thread.sleep here doesn't block the EDT. */
-    private static void simulateUpToDateCheck(java.util.function.Consumer<ProgressUpdate> publish)
-        throws InterruptedException {
-        String[] steps = {"Vérification des fichiers du jeu...", "Contrôle de l'intégrité...", "Jeu à jour !"};
-        int[] percents = {35, 75, 100};
-        for (int i = 0; i < steps.length; i++) {
-            publish.accept(new ProgressUpdate(percents[i], steps[i]));
-            Thread.sleep(600);
+    /**
+     * When the version string already matches (so {@code needsBaseUpdate}/{@code needsModUpdate} saw no
+     * reason to redownload), this is the real check that used to be faked by a staged sleep: re-hash
+     * every file the track's manifest lists and, the moment any one of them is missing or doesn't match,
+     * fall back to the exact same download+extract path a version bump would have taken - a replaced
+     * furymc-client.jar (or any other shipped file) gets silently put back, not just reported. Returns
+     * false (nothing to do) when the manifest isn't published yet, matching how an older/incomplete
+     * version.json already degrades gracefully elsewhere in this class.
+     */
+    private boolean reinstallIfTampered(Path installDir, String manifestUrl, String manifestSha256,
+        java.util.function.Consumer<ProgressUpdate> publish, Runnable reinstall) {
+        String manifestText = updateManager.fetchFileManifest(manifestUrl, manifestSha256);
+        if (manifestText == null) {
+            return false;
         }
+        publish.accept(new ProgressUpdate(0, "Contrôle de l'intégrité des fichiers...", BUSY_CHECKING));
+        List<IntegrityChecker.Mismatch> bad = integrityChecker.verify(
+            installDir,
+            manifestText,
+            (percent, status) -> publish.accept(new ProgressUpdate(percent, status)));
+        if (bad.isEmpty()) {
+            return false;
+        }
+        publish.accept(
+            new ProgressUpdate(
+                0,
+                bad.size() + " fichier(s) manquant(s) ou modifié(s) détecté(s) - réinstallation...",
+                BUSY_UPDATING));
+        reinstall.run();
+        return true;
     }
 
     /** One (percent, status) tick published from onPlay's SwingWorker - percent is -1 for steps whose
@@ -609,6 +738,8 @@ public class FuryMcLauncher extends JFrame {
                     // A relaunch is already in flight via SelfUpdater's helper script.
                     return null;
                 }
+                // While the loading card is up anyway: is the player still signed in from last time?
+                restoreSession();
                 return true;
             }
 
@@ -646,6 +777,10 @@ public class FuryMcLauncher extends JFrame {
         startBackgroundMusic();
         startServerStatusPinger();
         refreshPages(false);
+        mainCard.sessionChanged();
+        if (session == null) {
+            showSignIn();
+        }
     }
 
     /** Captures the two bits of real info this manifest carries that the UI cares about beyond updating
@@ -1168,6 +1303,20 @@ public class FuryMcLauncher extends JFrame {
                 + " 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z");
         static final Shape DOWNLOAD = Svg.path("M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3");
         static final Shape PLAY = Svg.path("M6 3.5 19.5 12 6 20.5Z");
+
+        // For the sign-in card (its mockup's own inline SVGs).
+        static final Shape FLAME_HEART =
+            Svg.path("M12 9.5c1.9 1.7 2.9 3.3 2.9 5 0 1.7-1.3 3-2.9 3s-2.9-1.3-2.9-3c0-1.7 1-3.3 2.9-5z");
+        static final Shape SHIELD_CHECK = Svg.path(
+            "M12 2.5 4.5 5.5v6c0 4.6 3.1 8.3 7.5 10 4.4-1.7 7.5-5.4 7.5-10v-6zM8.8 12.2l2.3 2.3 4.2-4.5");
+        static final Shape ALERT_CIRCLE =
+            Svg.path("M21.5 12a9.5 9.5 0 1 1-19 0a9.5 9.5 0 1 1 19 0ZM12 7.5V13M12 16.5h.01");
+        static final Shape EYE = Svg.path(
+            "M1.5 12S5.5 4.5 12 4.5 22.5 12 22.5 12 18.5 19.5 12 19.5 1.5 12 1.5 12ZM15 12a3 3 0 1 1-6 0a3 3 0 1 1"
+                + " 6 0Z");
+        static final Shape ARROW_LOGIN = Svg.path("M5 12h14M13 6l6 6-6 6");
+        // Chrome's own check mark, as it draws it in a 16px box.
+        static final Shape TICK = Svg.path("M11.65 1.95 13.7 3.45 6.45 12.35 2.45 8.05 4 6.45 6.15 8.6Z");
 
         // For the pages - same Feather set (their lines, circles and polylines written out as paths).
         static final Shape ARROW_RIGHT = Svg.path("M5 12H19M12 5l7 7-7 7");
@@ -1788,64 +1937,25 @@ public class FuryMcLauncher extends JFrame {
             setOpaque(true);
             setBackground(Color.BLACK);
 
-            // Inline-editable pseudo inside the profile pill - same field/logic as before (see
-            // savePseudoField), the pill around it now grows and shrinks with the name like the mockup's.
-            pseudoField = new PseudoField(config.getUsername());
+            // The pseudo inside the profile pill: the signed-in account's, there to be read. (It was a
+            // text field to type an offline-mode pseudo in; still a JTextField, never editable, so the
+            // pill keeps sizing itself around it as before.)
+            pseudoField = new PseudoField("");
             pseudoField.setOpaque(false);
             pseudoField.setBorder(null);
+            pseudoField.setEditable(false);
+            pseudoField.setFocusable(false);
             pseudoField.setForeground(INK);
-            pseudoField.setCaretColor(EMBER_BRIGHT);
-            pseudoField.setSelectionColor(alpha(EMBER, 0.45));
-            pseudoField.setSelectedTextColor(Color.WHITE);
             pseudoField.setFont(Fonts.RAJDHANI_600.deriveFont((float) (13.5 * s)));
-            // Grayscale antialiasing like the painted text around it, whatever the desktop's own setting.
-            pseudoField.putClientProperty(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
-            pseudoField.addFocusListener(new FocusAdapter() {
-
-                @Override
-                public void focusGained(FocusEvent e) {
-                    pseudoChanged();
-                }
-
-                @Override
-                public void focusLost(FocusEvent e) {
-                    savePseudoField();
-                    pseudoChanged();
-                }
-            });
-            pseudoField.addActionListener(e -> {
-                savePseudoField();
-                playButton.requestFocusInWindow();
-            });
-            pseudoField.getDocument()
-                .addDocumentListener(new DocumentListener() {
-
-                    @Override
-                    public void insertUpdate(DocumentEvent e) {
-                        pseudoChanged();
-                    }
-
-                    @Override
-                    public void removeUpdate(DocumentEvent e) {
-                        pseudoChanged();
-                    }
-
-                    @Override
-                    public void changedUpdate(DocumentEvent e) {
-                        pseudoChanged();
-                    }
-                });
             add(pseudoField);
 
-            // The mockup's "logout" glyph - there's no real account to log out of in an offline-mode
-            // launcher, so clicking it does the closest thing: focus + select the pseudo to change it.
-            editIcon.setToolTipText("Modifier le pseudo");
+            // The mockup's "logout" glyph, now doing what it shows.
+            editIcon.setToolTipText("Se déconnecter");
             editIcon.addMouseListener(new MouseAdapter() {
 
                 @Override
                 public void mouseClicked(MouseEvent e) {
-                    pseudoField.requestFocusInWindow();
-                    pseudoField.selectAll();
+                    signOut();
                 }
             });
             add(editIcon);
@@ -1939,16 +2049,10 @@ public class FuryMcLauncher extends JFrame {
             FuryMcLauncher.this.validate();
             ensureLayers(screenScale() * s);
             startNanos = System.nanoTime();
-            // Jouer gets the keyboard, not the pseudo field as before: the screen comes up without a
-            // blinking caret in the profile pill (as in the mockup), and Espace starts the game. A player
-            // with no pseudo yet still lands straight in the field.
-            if (pseudoField.getText()
-                .trim()
-                .isEmpty()) {
-                pseudoField.requestFocusInWindow();
-            } else {
-                playButton.requestFocusInWindow();
-            }
+            // Jouer gets the keyboard: the screen comes up without a caret anywhere (as in the mockup),
+            // and Espace starts the game. With nobody signed in, the sign-in card takes it right after
+            // (see transitionToMain).
+            playButton.requestFocusInWindow();
             if (motion) {
                 clock.start();
                 // No point repainting 30 times a second into a minimized window.
@@ -1974,8 +2078,15 @@ public class FuryMcLauncher extends JFrame {
             }
         }
 
-        private void pseudoChanged() {
+        /** To call when someone signs in or out: the profile pill shows that account's pseudo, or isn't
+         *  there at all while nobody is signed in (the sign-in card's mockup has no pill). */
+        void sessionChanged() {
+            SiteAuth.Session account = session;
+            pseudoField.setText(account == null ? "" : account.username);
+            pseudoField.setVisible(account != null);
+            editIcon.setVisible(account != null);
             revalidate();
+            doLayout();
             refresh();
         }
 
@@ -2282,7 +2393,9 @@ public class FuryMcLauncher extends JFrame {
             }
 
             blit(g2, sidebarGlass, 1F);
-            blit(g2, pillGlass, 1F);
+            if (session != null) {
+                blit(g2, pillGlass, 1F);
+            }
             if (home) {
                 for (int i = 0; i < linkGlass.length; i++) {
                     // (the glow of a hovered pill - not in the mockup, a still has no hover - then the pill)
@@ -2540,7 +2653,14 @@ public class FuryMcLauncher extends JFrame {
         private void paintTopBar(Graphics2D g2) {
             double k = g2.getTransform()
                 .getScaleX();
+            paintBrand(g2);
+            if (session != null) {
+                paintAvatar(g2, k);
+            }
+            paintBell(g2, k, bell.hovered);
+        }
 
+        void paintBrand(Graphics2D g2) {
             // .brand-mark: the flame, filled with its own bottom-left to top-right gradient
             AffineTransform mock = iconSpace(g2, Mock.BRAND_X, Mock.BRAND_Y, Mock.BRAND_MARK);
             g2.setPaint(
@@ -2558,7 +2678,9 @@ public class FuryMcLauncher extends JFrame {
             double wordsX = Mock.BRAND_X + Mock.BRAND_MARK + Mock.BRAND_GAP;
             draw(g2, label("FURY", brandFont, 1, kerningFury), wordsX, Mock.BRAND_BASELINE_1, INK);
             draw(g2, label("MC", brandFont, 1, kerningMc), wordsX, Mock.BRAND_BASELINE_2, EMBER_BRIGHT);
+        }
 
+        private void paintAvatar(Graphics2D g2, double k) {
             // .avatar { 26px; background: radial-gradient(circle at 32% 28%, #ffb27a, ember 55%, ember-deep);
             // border: 1px solid rgba(255,200,150,.5) } + the pseudo's initial in Cinzel. The pill behind it
             // is one of the glass sprites.
@@ -2581,11 +2703,13 @@ public class FuryMcLauncher extends JFrame {
                 Label letter = label(initial, font, 0);
                 draw(g2, letter, pillX + 20 - letter.width / 2, Mock.PILL_Y + 23.5, new Color(0x2A, 0x0E, 0x09));
             }
+        }
 
+        void paintBell(Graphics2D g2, double k, boolean hovered) {
             // .winctl .icon-btn { opacity: .68 } :hover { opacity: 1 } - the bell, and its
             // .notif-dot::after { top: -2px; right: -2px; width: 6px; height: 6px; background: ember-bright;
             // box-shadow: 0 0 6px 1px rgba(255,148,82,.9) }. Minimize and close paint themselves.
-            float opacity = bell.hovered ? 1F : 0.68F;
+            float opacity = hovered ? 1F : 0.68F;
             strokeIcon(g2, Icons.BELL, Mock.BELL_X, Mock.ICON_Y, Mock.ICON, 2, alpha(INK, opacity), true);
             blit(g2, bellGlow, opacity);
             g2.setColor(alpha(EMBER_BRIGHT, opacity));
@@ -2888,20 +3012,25 @@ public class FuryMcLauncher extends JFrame {
 
             // The frosted panels of the screen being shown: the rail and the profile pill always, then
             // either the home column's three link pills or the cards of the current page.
-            String panels = pillLayout + "/" + pageCardsKey;
+            boolean pillShown = session != null;
+            String panels = pillLayout + "/" + pageCardsKey + "/" + pillShown;
             if (!panels.equals(glassLayout)) {
                 glassLayout = panels;
                 List<Shape> shapes = new ArrayList<>();
                 List<Mask> masks = new ArrayList<>();
                 shapes.add(sidebar);
                 masks.add(sidebarMask);
-                shapes.add(pillShape);
-                masks.add(pillMask);
+                if (pillShown) {
+                    shapes.add(pillShape);
+                    masks.add(pillMask);
+                }
                 // An ember behind a panel is dimmed by that panel's tint: a lot by the dark sidebar, pill
                 // and cards, hardly at all by the near-clear link pills.
                 float[] transmission = new float[2 + Math.max(links.length, pageCards.size())];
                 transmission[0] = 0.36F;
-                transmission[1] = 0.4F;
+                if (pillShown) {
+                    transmission[1] = 0.4F;
+                }
                 pageGlass.clear();
                 if (view == View.HOME) {
                     for (int i = 0; i < links.length; i++) {
@@ -3887,10 +4016,9 @@ public class FuryMcLauncher extends JFrame {
         }
     }
 
-    /** The pseudo inside the profile pill. While it isn't being edited it's painted like every other
-     *  label of the screen (same outlines, same sub-pixel spacing), so the pill at rest is the mockup's to
-     *  the pixel; once it has the keyboard it's a plain Swing text field again, caret and selection
-     *  included. MainCard resizes the pill around whichever of the two is showing. */
+    /** The pseudo inside the profile pill: the signed-in account's (see MainCard#sessionChanged). It is
+     *  painted like every other label of the screen (same outlines, same sub-pixel spacing), so the pill
+     *  is the mockup's to the pixel; MainCard sizes the pill around it. */
     private final class PseudoField extends JTextField {
 
         PseudoField(String text) {
@@ -3979,8 +4107,7 @@ public class FuryMcLauncher extends JFrame {
     }
 
     /** The glyph at the end of the profile pill - the mockup's "logout" icon, drawn as-is. Clicking it
-     *  focuses the pseudo field (see MainCard's constructor): there's no real account session to log out
-     *  of here, just a local offline-mode pseudo to change. */
+     *  signs the player out (see {@link #signOut}) and brings the sign-in card back. */
     private final class EditPseudoIcon extends JComponent {
 
         private boolean hovered;
@@ -4555,6 +4682,1276 @@ public class FuryMcLauncher extends JFrame {
     }
 
     // ---- pages (Actualités / Boutique / Discord) ---------------------------------------------------
+
+    // =============================================================================================
+    //  Sign-in with the website account - the "Connexion au compte du site" mockup
+    // =============================================================================================
+
+    /** Measurements of the sign-in card of the "Launcher FuryMc - Connexion au compte du site" mockup, in
+     *  its CSS pixels, read from the browser's own layout of it (see the pack's outils/mesurer.py). The
+     *  card is a column: everything below is an offset from its top-left corner, and its height follows
+     *  from what it holds (see {@link LoginOverlay#arrange}). */
+    private static final class LoginMock {
+
+        static final double W = 372; // form { width: 372px }
+        static final double X = Mock.IN_X + Mock.IN_W / 2 - W / 2; // left: 50%; transform: translate(-50%, ...)
+        static final double CENTER_Y = Mock.IN_Y + 0.53 * Mock.IN_H; // top: 53%
+        static final double RADIUS = 14;
+        static final double LEFT = 29; // border 1px + padding 28px
+        static final double INNER = 314;
+        static final double TOP = 27; // border 1px + padding 26px
+        static final double BOTTOM = 23; // padding 22px + border 1px
+        static final double GAP = 14; // form { gap: 14px }
+
+        // head: the 34px mark, then the title over its one line of explanation
+        static final double MARK_Y = 2.687;
+        static final double MARK = 34;
+        static final double TITLE_X = 75; // 29 + 34 + gap 12
+        static final double TITLE_BASELINE = 16;
+        static final double SUB_BASELINE = 33.843;
+        static final double HEAD = 39.391 + 2 + GAP; // to the top of what comes next
+
+        // the red line under the head, when something went wrong
+        static final double ALERT_H = 36.875;
+        static final double ALERT_ICON_X = 42;
+        static final double ALERT_ICON_Y = 10.437;
+        static final double ALERT_TEXT_X = 67;
+        static final double ALERT_BASELINE = 22;
+
+        // a labelled field: the label's 15px line, 6px, the 42px box
+        static final double LABEL_BASELINE = 11;
+        static final double FIELD_Y = 21;
+        static final double FIELD_H = 42;
+        static final double FIELD_TEXT_X = 45; // 29 + border 1 + padding 13 + the input's own 2px
+        static final double NAME_ROOM = 282; // how wide the pseudo can be typed before it scrolls
+        static final double SECRET_ROOM = 260; // the password: the eye takes the rest
+        static final double FIELD_BASELINE = 25.493;
+        static final double FIELD_STEP = FIELD_Y + FIELD_H + GAP;
+        static final double EYE_X = 313;
+        static final double EYE_Y = 12.5;
+        static final double EYE = 17;
+
+        // "Rester connecté" ... "Mot de passe oublié ?"
+        static final double ROW_H = 18;
+        static final double ROW_BASELINE = 13;
+        static final double CHECK = 16;
+        static final double CHECK_TEXT_X = 53; // 29 + 16 + gap 8
+
+        // the wide button (margin-top: 2px), and the centered line under it
+        static final double BUTTON_Y = 2;
+        static final double BUTTON_H = 46;
+        static final double BUTTON_BASELINE = 27.5; // its 19px line centered in the 44px inside
+        static final double BUTTON_RADIUS = 10;
+        static final double FOOT_BASELINE = 13;
+        static final double FOOT_H = 18;
+
+        // the six boxes of the two-factor code: 50px tall in a 52px row, 8px apart
+        static final double CODE_Y = 22;
+        static final double CODE_H = 50;
+        static final double CODE_W = (INNER - 2 - 5 * 8) / 6;
+        static final double CODE_PITCH = CODE_W + 8;
+        static final double CODE_BASELINE = 31.5; // Cinzel's 27px line centered in the 48px inside
+        static final double CODE_STEP = FIELD_Y + 52 + GAP;
+        static final double BACK_H = 26;
+        static final double BACK_BASELINE = 17;
+
+        private LoginMock() {}
+    }
+
+    /** Like {@link #label}, with the typeface's own pair kerning applied - what a browser does, and what
+     *  the two Cinzel titles of the sign-in card need to come out as wide as in the mockup. */
+    private static Label kernedLabel(String text, Font font, double letterSpacing) {
+        String key = "kerned/" + font.getFontName() + '/' + font.getSize2D() + '/' + letterSpacing + '/' + text;
+        Label label = LABELS.get(key);
+        if (label == null) {
+            Map<java.awt.font.TextAttribute, Object> kerning = new HashMap<>();
+            kerning.put(java.awt.font.TextAttribute.KERNING, java.awt.font.TextAttribute.KERNING_ON);
+            char[] chars = text.toCharArray();
+            GlyphVector glyphs = font.deriveFont(kerning)
+                .layoutGlyphVector(LABEL_CONTEXT, chars, 0, chars.length, Font.LAYOUT_LEFT_TO_RIGHT);
+            int count = glyphs.getNumGlyphs();
+            for (int i = 1; i <= count; i++) {
+                Point2D position = glyphs.getGlyphPosition(i);
+                glyphs.setGlyphPosition(i, new Point2D.Double(position.getX() + i * letterSpacing, position.getY()));
+            }
+            label = new Label(glyphs.getOutline(), glyphs.getGlyphPosition(count).getX());
+            LABELS.put(key, label);
+        }
+        return label;
+    }
+
+    /** The sign-in window: a dark veil over the whole main screen with the mockup's card in its middle,
+     *  shown for as long as nobody is signed in - the launcher can't be used without an account of the
+     *  website. It lives in the frame's layered pane, above the main card, and takes every click meant
+     *  for what is under it; the brand and the three window glyphs of the top bar are painted again over
+     *  the veil, and minimize / close still answer, like in the mockup.
+     *
+     *  <p>
+     *  Two steps: pseudo (or e-mail) + password, then - only for an account that has two-factor
+     *  authentication on - the 6-digit code. The network calls are {@link SiteAuth}'s, made off the
+     *  event thread; the password is held just long enough to make them. */
+    private final class LoginOverlay extends JComponent {
+
+        private final Font titleFont = Fonts.CINZEL_800.deriveFont(19F);
+        private final Font subFont = Fonts.RAJDHANI_500.deriveFont(13.5F);
+        private final Font subStrongFont = Fonts.RAJDHANI_600.deriveFont(13.5F);
+        private final Font labelFont = Fonts.RAJDHANI_600.deriveFont(11.5F);
+        private final Font fieldFont = Fonts.RAJDHANI_600.deriveFont(15F);
+        private final Font buttonFont = Fonts.RAJDHANI_700.deriveFont(15.5F);
+        private final Font digitFont = Fonts.CINZEL_800.deriveFont(20F);
+
+        private final Color placeholder = new Color(0xA8, 0x8A, 0x7D);
+        private final Color alertInk = new Color(0xFF, 0xB3, 0xAA);
+
+        private final LoginField nameField = new LoginField("Ton pseudo ou ton e-mail");
+        private final SecretField passField = new SecretField("Ton mot de passe");
+        private final CodeField codeField = new CodeField();
+        private final Hot eye = new Hot("Afficher ou masquer le mot de passe", true, this::toggleSecret);
+        private final Hot keepBox = new Hot(null, true, this::toggleKeep);
+        private final Hot forgot = new Hot(null, true, () -> browse("/user/password/reset"));
+        private final Hot submit = new Hot(null, true, this::submit);
+        private final Hot create = new Hot(null, true, () -> browse("/user/register"));
+        private final Hot back = new Hot(null, true, this::backToCredentials);
+        private final Hot minimize = new Hot(null, false, () -> FuryMcLauncher.this.setState(JFrame.ICONIFIED));
+        private final Hot close = new Hot(
+            null,
+            false,
+            () -> FuryMcLauncher.this.dispatchEvent(new WindowEvent(FuryMcLauncher.this, WindowEvent.WINDOW_CLOSING)));
+
+        // What the card is showing.
+        private boolean codeStep;
+        private boolean busy;
+        private boolean keep = true;
+        private boolean secretShown;
+        private String error = "";
+        // Held between the two steps only: the code goes to the site together with them.
+        private String pendingLogin;
+        private char[] pendingPassword;
+
+        // Results of arrange(), in mockup px.
+        private double cardTop;
+        private double cardH;
+        private double alertY;
+        private double nameY;
+        private double passY;
+        private double rowY;
+        private double codeY;
+        private double buttonY;
+        private double footY;
+
+        // Pre-rendered pictures (see MainCard.Sprite): the card's three shadows, then everything the
+        // card and the top bar show that isn't moving.
+        private Sprite[] shadows;
+        private String shadowsKey;
+        private Sprite ink;
+        private Sprite bar;
+        private String inkKey;
+        private double layersDensity;
+
+        // Set while this code, not the player, changes a field's text.
+        private boolean filling;
+
+        private float appear = 1F;
+        private Timer appearTimer;
+        private final Timer spinner = new Timer(33, e -> repaintButton());
+        private long spinnerStart;
+
+        LoginOverlay() {
+            setLayout(null);
+            setOpaque(false);
+            // (takes the keyboard itself while the site is being asked, see setBusy)
+            setFocusable(true);
+            // Tab goes round the card and never down to the screen under the veil.
+            setFocusCycleRoot(true);
+            add(nameField);
+            add(passField);
+            add(codeField);
+            for (Hot hot : new Hot[] {eye, keepBox, forgot, submit, create, back, minimize, close}) {
+                add(hot);
+            }
+            nameField.addActionListener(e -> {
+                if (passField.getPassword().length == 0) {
+                    passField.requestFocusInWindow();
+                } else {
+                    submit();
+                }
+            });
+            passField.addActionListener(e -> submit());
+
+            // The veil is as good a place to drag the window by as the background it covers. A click
+            // on it lands nowhere else: the main screen stays out of reach until someone is signed in.
+            Point[] dragOrigin = new Point[1];
+            addMouseListener(new MouseAdapter() {
+
+                @Override
+                public void mousePressed(MouseEvent e) {
+                    dragOrigin[0] = e.getPoint();
+                }
+            });
+            addMouseMotionListener(new MouseMotionAdapter() {
+
+                @Override
+                public void mouseDragged(MouseEvent e) {
+                    if (dragOrigin[0] != null) {
+                        Point at = FuryMcLauncher.this.getLocation();
+                        FuryMcLauncher.this
+                            .setLocation(at.x + e.getX() - dragOrigin[0].x, at.y + e.getY() - dragOrigin[0].y);
+                    }
+                }
+            });
+        }
+
+        /** Brings the card up on its first step, with {@code notice} (may be empty) on its red line and
+         *  the last pseudo used already typed in. */
+        void open(String notice) {
+            codeStep = false;
+            busy = false;
+            error = notice == null ? "" : notice;
+            keep = config.getKeepSession();
+            secretShown = false;
+            forgetPending();
+            fill(nameField, config.getUsername());
+            fill(passField, "");
+            codeField.clear();
+            setBounds(0, 0, getParent().getWidth(), getParent().getHeight());
+            setVisible(true);
+            stepChanged();
+            fadeIn();
+        }
+
+        void dismiss() {
+            spinner.stop();
+            forgetPending();
+            fill(passField, "");
+            codeField.clear();
+            setVisible(false);
+        }
+
+        private void fill(JTextField field, String text) {
+            filling = true;
+            try {
+                field.setText(text);
+            } finally {
+                filling = false;
+            }
+        }
+
+        private void forgetPending() {
+            pendingLogin = null;
+            if (pendingPassword != null) {
+                java.util.Arrays.fill(pendingPassword, '\0');
+                pendingPassword = null;
+            }
+        }
+
+        // ---- what the player does -----------------------------------------------------------------
+
+        private void toggleSecret() {
+            secretShown = !secretShown;
+            passField.setEchoChar(secretShown ? (char) 0 : '•');
+            refresh();
+        }
+
+        private void toggleKeep() {
+            keep = !keep;
+            refresh();
+        }
+
+        /** "Créer un compte" / "Mot de passe oublié ?": the site's own pages, in the player's browser. */
+        private void browse(String path) {
+            try {
+                Desktop.getDesktop()
+                    .browse(URI.create(site.siteUrl() + path));
+            } catch (Exception e) {
+                setError("Impossible d'ouvrir le navigateur : " + site.siteUrl() + path);
+            }
+        }
+
+        private void backToCredentials() {
+            if (busy) {
+                return;
+            }
+            forgetPending();
+            codeStep = false;
+            error = "";
+            fill(passField, "");
+            codeField.clear();
+            stepChanged();
+        }
+
+        private void setError(String message) {
+            error = message;
+            arrangeAndRefresh();
+        }
+
+        /** The wide button, or Entrée in a field. */
+        private void submit() {
+            if (busy) {
+                return;
+            }
+            String login;
+            char[] password;
+            String code = null;
+            if (codeStep) {
+                code = codeField.digits();
+                if (code.length() < 6) {
+                    setError("Entre les 6 chiffres du code.");
+                    return;
+                }
+                login = pendingLogin;
+                password = pendingPassword == null ? new char[0] : pendingPassword.clone();
+            } else {
+                login = nameField.getText()
+                    .trim();
+                password = passField.getPassword();
+                if (login.isEmpty() || password.length == 0) {
+                    setError("Renseigne ton pseudo et ton mot de passe.");
+                    (login.isEmpty() ? nameField : passField).requestFocusInWindow();
+                    return;
+                }
+            }
+            error = "";
+            setBusy(true);
+            String sentLogin = login;
+            char[] sentPassword = password;
+            String sentCode = code;
+            boolean keepSession = keep;
+            new SwingWorker<SiteAuth.Result, Void>() {
+
+                @Override
+                protected SiteAuth.Result doInBackground() {
+                    return site.authenticate(sentLogin, new String(sentPassword), sentCode);
+                }
+
+                @Override
+                protected void done() {
+                    SiteAuth.Result result;
+                    try {
+                        result = get();
+                    } catch (Exception e) {
+                        result = null;
+                    }
+                    answered(result, sentLogin, sentPassword, keepSession);
+                }
+            }.execute();
+        }
+
+        /** The site's answer to submit(), back on the event thread. */
+        private void answered(SiteAuth.Result result, String login, char[] password, boolean keepSession) {
+            setBusy(false);
+            if (!isVisible()) {
+                java.util.Arrays.fill(password, '\0');
+                return;
+            }
+            if (result == null) {
+                java.util.Arrays.fill(password, '\0');
+                setError(SiteAuth.MSG_UNREACHABLE);
+                return;
+            }
+            switch (result.status) {
+                case OK:
+                    java.util.Arrays.fill(password, '\0');
+                    if (!SiteAuth.playable(result.session.username)) {
+                        // An account whose name the game can't take: no session is kept for it.
+                        String token = result.session.token;
+                        Thread goodbye = new Thread(() -> site.logout(token), "furymc-logout");
+                        goodbye.setDaemon(true);
+                        goodbye.start();
+                        if (codeStep) {
+                            forgetPending();
+                            codeStep = false;
+                            error = SiteAuth.MSG_BAD_NAME;
+                            stepChanged();
+                        } else {
+                            fill(passField, "");
+                            setError(SiteAuth.MSG_BAD_NAME);
+                        }
+                        return;
+                    }
+                    signedIn(result.session, keepSession);
+                    return;
+                case NEED_CODE:
+                    forgetPending();
+                    pendingLogin = login;
+                    pendingPassword = password;
+                    codeStep = true;
+                    error = "";
+                    fill(passField, "");
+                    codeField.clear();
+                    stepChanged();
+                    return;
+                default:
+                    java.util.Arrays.fill(password, '\0');
+                    if (codeStep) {
+                        codeField.clear();
+                        if (result.status != SiteAuth.Status.REFUSED || !SiteAuth.MSG_BAD_CODE.equals(result.message)) {
+                            // Anything but a wrong code (wrong password after all, banned, site down)
+                            // is said on the first step: that's where it can be acted on.
+                            forgetPending();
+                            codeStep = false;
+                            error = result.message;
+                            stepChanged();
+                            return;
+                        }
+                    } else {
+                        fill(passField, "");
+                        if (secretShown) {
+                            toggleSecret();
+                        }
+                    }
+                    setError(result.message);
+                    (codeStep ? codeField : passField).requestFocusInWindow();
+            }
+        }
+
+        private void setBusy(boolean busy) {
+            this.busy = busy;
+            nameField.setEditable(!busy);
+            nameField.setFocusable(!busy);
+            passField.setEditable(!busy);
+            passField.setFocusable(!busy);
+            codeField.setFocusable(!busy);
+            if (busy) {
+                spinnerStart = System.nanoTime();
+                if (mainCard.motion) {
+                    spinner.start();
+                }
+                requestFocusInWindow();
+            } else {
+                spinner.stop();
+            }
+            arrangeAndRefresh();
+        }
+
+        /** After switching between the two steps: the right children showing, the keyboard where the
+         *  player is about to type. */
+        private void stepChanged() {
+            nameField.setVisible(!codeStep);
+            passField.setVisible(!codeStep);
+            eye.setVisible(!codeStep);
+            keepBox.setVisible(!codeStep);
+            forgot.setVisible(!codeStep);
+            create.setVisible(!codeStep);
+            codeField.setVisible(codeStep);
+            back.setVisible(codeStep);
+            arrangeAndRefresh();
+            if (codeStep) {
+                codeField.requestFocusInWindow();
+            } else if (nameField.getText()
+                .trim()
+                .isEmpty()) {
+                nameField.requestFocusInWindow();
+            } else {
+                passField.requestFocusInWindow();
+            }
+        }
+
+        // ---- layout -------------------------------------------------------------------------------
+
+        private void arrangeAndRefresh() {
+            revalidate();
+            doLayout();
+            refresh();
+        }
+
+        /** To call after changing anything the card draws: its pictures are thrown away and redone on
+         *  the next paint. */
+        void refresh() {
+            inkKey = null;
+            repaint();
+        }
+
+        private void repaintButton() {
+            double s = mainCard.s;
+            repaint(
+                (int) Math.floor((LoginMock.X + LoginMock.LEFT) * s),
+                (int) Math.floor(buttonY * s),
+                (int) Math.ceil(LoginMock.INNER * s) + 1,
+                (int) Math.ceil(LoginMock.BUTTON_H * s) + 1);
+        }
+
+        @Override
+        public void doLayout() {
+            if (getWidth() > 0) {
+                arrange();
+            }
+        }
+
+        /** The card's column, top to bottom (see {@link LoginMock}), then its children over the places
+         *  it gives them. */
+        private void arrange() {
+            double s = mainCard.s;
+            double content = codeStep
+                ? LoginMock.CODE_STEP + LoginMock.BUTTON_Y + LoginMock.BUTTON_H + LoginMock.GAP + LoginMock.BACK_H
+                : 2 * LoginMock.FIELD_STEP + LoginMock.ROW_H + LoginMock.GAP + LoginMock.BUTTON_Y + LoginMock.BUTTON_H
+                    + LoginMock.GAP + LoginMock.FOOT_H;
+            boolean alert = !error.isEmpty();
+            cardH = LoginMock.TOP + LoginMock.HEAD + (alert ? LoginMock.ALERT_H + LoginMock.GAP : 0) + content
+                + LoginMock.BOTTOM;
+            cardTop = LoginMock.CENTER_Y - cardH / 2;
+            double y = cardTop + LoginMock.TOP + LoginMock.HEAD;
+            alertY = y;
+            if (alert) {
+                y += LoginMock.ALERT_H + LoginMock.GAP;
+            }
+            double left = LoginMock.X + LoginMock.LEFT;
+            if (codeStep) {
+                codeY = y;
+                y += LoginMock.CODE_STEP;
+                buttonY = y + LoginMock.BUTTON_Y;
+                y = buttonY + LoginMock.BUTTON_H + LoginMock.GAP;
+                footY = y;
+                place(codeField, left, codeY + LoginMock.FIELD_Y, LoginMock.INNER, 52, 0);
+                Label backLabel = label("Revenir aux identifiants", subStrongFont, 0);
+                place(back, LoginMock.X + (LoginMock.W - backLabel.width) / 2 - 4, footY, backLabel.width + 8,
+                    LoginMock.BACK_H, 0);
+            } else {
+                nameY = y;
+                y += LoginMock.FIELD_STEP;
+                passY = y;
+                y += LoginMock.FIELD_STEP;
+                rowY = y;
+                y += LoginMock.ROW_H + LoginMock.GAP;
+                buttonY = y + LoginMock.BUTTON_Y;
+                y = buttonY + LoginMock.BUTTON_H + LoginMock.GAP;
+                footY = y;
+                placeField(nameField, nameY, LoginMock.NAME_ROOM);
+                placeField(passField, passY, LoginMock.SECRET_ROOM);
+                place(eye, LoginMock.X + LoginMock.EYE_X, passY + LoginMock.FIELD_Y + LoginMock.EYE_Y, LoginMock.EYE,
+                    LoginMock.EYE, 6);
+                place(keepBox, left, rowY, LoginMock.CHECK + 8 + label("Rester connecté", subFont, 0).width,
+                    LoginMock.ROW_H, 1);
+                double forgotW = label("Mot de passe oublié ?", subFont, 0).width;
+                place(forgot, left + LoginMock.INNER - forgotW, rowY, forgotW, LoginMock.ROW_H, 1);
+                double question = label("Pas encore de compte ? ", subFont, 0).width;
+                double link = label("Créer un compte", subStrongFont, 0).width;
+                place(create, LoginMock.X + (LoginMock.W - question - link) / 2 + question, footY, link,
+                    LoginMock.FOOT_H, 1);
+            }
+            place(submit, left, buttonY, LoginMock.INNER, LoginMock.BUTTON_H, 0);
+            place(minimize, Mock.MINIMIZE_X, Mock.ICON_Y, Mock.ICON, Mock.ICON, 7);
+            place(close, Mock.CLOSE_X, Mock.ICON_Y, Mock.ICON, Mock.ICON, 7);
+        }
+
+        private void place(JComponent child, double x, double y, double w, double h, double slack) {
+            double s = mainCard.s;
+            int left = (int) Math.floor((x - slack) * s);
+            int top = (int) Math.floor((y - slack) * s);
+            child.setBounds(left, top, (int) Math.ceil((x + w + slack) * s) - left, (int) Math.ceil((y + h + slack) * s) - top);
+        }
+
+        /** A text field over the inside of its painted box: its first glyph and its baseline exactly
+         *  where the mockup's input has them. */
+        private void placeField(JTextField field, double groupY, double width) {
+            double s = mainCard.s;
+            Font font = Fonts.RAJDHANI_600.deriveFont((float) (15 * s));
+            if (!font.equals(field.getFont())) {
+                field.setFont(font);
+            }
+            FontMetrics metrics = field.getFontMetrics(font);
+            int baseline = (int) Math.round((groupY + LoginMock.FIELD_Y + LoginMock.FIELD_BASELINE) * s);
+            field.setBounds(
+                (int) Math.floor((LoginMock.X + LoginMock.FIELD_TEXT_X) * s),
+                baseline - metrics.getAscent(),
+                (int) Math.ceil(width * s),
+                metrics.getHeight());
+        }
+
+        /** Graphics for a child, in mockup coordinates from the window's corner (as MainCard's). */
+        private Graphics2D mock(Graphics g, JComponent child) {
+            Graphics2D g2 = (Graphics2D) g.create();
+            g2.translate(-child.getX(), -child.getY());
+            hints(g2);
+            g2.scale(mainCard.s, mainCard.s);
+            return g2;
+        }
+
+        // ---- painting -----------------------------------------------------------------------------
+
+        private void fadeIn() {
+            if (appearTimer != null) {
+                appearTimer.stop();
+            }
+            if (!mainCard.motion) {
+                appear = 1F;
+                return;
+            }
+            // @keyframes cardIn: .35s ease-out, from transparent (the mockup's card also grows from 97%:
+            // left out, its text fields are real components and don't scale).
+            appear = 0F;
+            long start = System.nanoTime();
+            appearTimer = new Timer(16, null);
+            appearTimer.addActionListener(e -> {
+                double t = Math.min(1, (System.nanoTime() - start) / 0.35e9);
+                appear = (float) (1 - (1 - t) * (1 - t));
+                if (t >= 1) {
+                    appearTimer.stop();
+                }
+                repaint();
+            });
+            appearTimer.start();
+        }
+
+        private void paintVeil(Graphics2D g) {
+            Graphics2D g2 = (Graphics2D) g.create();
+            hints(g2);
+            g2.scale(mainCard.s, mainCard.s);
+            double k = g2.getTransform()
+                .getScaleX();
+            // .veil { position: absolute; inset: 0; background: rgba(6,3,2,.74) } - inside the window's
+            // own 1px border, which stays as bright as on the main screen.
+            double line = hairline(k);
+            Rectangle2D.Double window = snapBox(0, 0, Mock.W, Mock.H, k);
+            g2.setColor(new Color(6, 3, 2, 189));
+            g2.fill(rr(window.x + line, window.y + line, window.width - 2 * line, window.height - 2 * line, Mock.RADIUS - line));
+            g2.dispose();
+        }
+
+        @Override
+        protected void paintComponent(Graphics g) {
+            Graphics2D g2 = (Graphics2D) g.create();
+            hints(g2);
+            g2.scale(mainCard.s, mainCard.s);
+            double k = g2.getTransform()
+                .getScaleX();
+            if (k != layersDensity) {
+                layersDensity = k;
+                shadowsKey = null;
+                inkKey = null;
+            }
+            paintVeil((Graphics2D) g);
+
+            Rectangle2D.Double card = snapBox(LoginMock.X, cardTop, LoginMock.W, cardH, k);
+            String geometry = card.y + "/" + card.height;
+            if (!geometry.equals(shadowsKey)) {
+                shadowsKey = geometry;
+                // box-shadow: 0 30px 70px -20px rgba(0,0,0,.9), 0 0 0 1px rgba(0,0,0,.5),
+                //             0 0 70px -24px rgba(255,90,43,.45)
+                shadows = new Sprite[] {
+                    mainCard.buildShadow(
+                        k,
+                        new Rectangle2D.Double(card.x + 20, card.y + 50, card.width - 40, card.height - 40),
+                        35,
+                        new Color(0, 0, 0, 230)),
+                    mainCard.buildShadow(
+                        k,
+                        new Rectangle2D.Double(card.x + 24, card.y + 24, card.width - 48, card.height - 48),
+                        35,
+                        new Color(255, 90, 43, 115))};
+            }
+            String state = geometry + "/" + codeStep + busy + keep + secretShown + "/" + error + "/"
+                + codeField.digits() + "/" + focusKey() + "/" + hoverKey();
+            if (!state.equals(inkKey)) {
+                inkKey = state;
+                ink = mainCard.render(k, card.x - 48, card.y - 48, card.width + 96, card.height + 96, this::paintCard);
+                bar = mainCard.render(k, 0, 0, Mock.W, 76, this::paintTopBar);
+            }
+            for (Sprite shadow : shadows) {
+                mainCard.blit(g2, shadow, appear);
+            }
+            mainCard.blit(g2, ink, appear);
+            if (busy) {
+                paintSpinner(g2);
+            }
+            mainCard.blit(g2, bar, 1F);
+            g2.dispose();
+        }
+
+        private String focusKey() {
+            StringBuilder key = new StringBuilder();
+            key.append(nameField.isFocusOwner() ? 'n' : '-')
+                .append(passField.isFocusOwner() || eye.isFocusOwner() ? 'p' : '-')
+                .append(codeField.isFocusOwner() ? 'c' : '-');
+            for (Hot hot : new Hot[] {eye, keepBox, forgot, submit, create, back}) {
+                key.append(hot.ring() ? 'r' : '-');
+            }
+            return key.toString();
+        }
+
+        private String hoverKey() {
+            StringBuilder key = new StringBuilder();
+            for (Hot hot : new Hot[] {eye, keepBox, forgot, submit, create, back, minimize, close}) {
+                key.append(hot.hovered ? 'h' : '-')
+                    .append(hot.pressed ? 'p' : '-');
+            }
+            return key.toString();
+        }
+
+        /** The brand and the three window glyphs, at full brightness over the veil. */
+        private void paintTopBar(Graphics2D g2) {
+            double k = g2.getTransform()
+                .getScaleX();
+            mainCard.paintBrand(g2);
+            mainCard.paintBell(g2, k, false);
+            strokeIcon(g2, Icons.MINIMIZE, Mock.MINIMIZE_X, Mock.ICON_Y, Mock.ICON, 2.4,
+                alpha(INK, minimize.hovered ? 1 : 0.68), false);
+            strokeIcon(g2, Icons.CLOSE, Mock.CLOSE_X, Mock.ICON_Y, Mock.ICON, 2.2,
+                alpha(INK, close.hovered ? 1 : 0.68), false);
+        }
+
+        /** Everything the card shows, bar its two big shadows, what is typed in its fields and the
+         *  spinner. */
+        private void paintCard(Graphics2D g2) {
+            double k = g2.getTransform()
+                .getScaleX();
+            double line = hairline(k);
+            double left = LoginMock.X + LoginMock.LEFT;
+            Rectangle2D.Double card = snapBox(LoginMock.X, cardTop, LoginMock.W, cardH, k);
+
+            // form { background: linear-gradient(180deg, #1c0e0b, #120807); border: 1px solid
+            // rgba(255,146,66,.24); border-radius: 14px } and the middle one of its three shadows.
+            g2.setColor(new Color(0, 0, 0, 128));
+            g2.fill(rr(card.x - line, card.y - line, card.width + 2 * line, card.height + 2 * line, LoginMock.RADIUS + line));
+            g2.setPaint(
+                cssGradient(card, 180, new float[] {0F, 1F}, new Color[] {new Color(0x1C, 0x0E, 0x0B), new Color(0x12, 0x08, 0x07)}));
+            g2.fill(rr(card, LoginMock.RADIUS));
+            border(g2, card, LoginMock.RADIUS, line, new Color(255, 146, 66, 61));
+
+            double top = cardTop + LoginMock.TOP;
+            if (codeStep) {
+                // the shield: stroke #ff9452, 1.8
+                AffineTransform saved = iconSpace(g2, left, top + LoginMock.MARK_Y, LoginMock.MARK);
+                g2.setStroke(new BasicStroke(1.8F, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+                g2.setColor(EMBER_BRIGHT);
+                g2.draw(Icons.SHIELD_CHECK);
+                g2.setTransform(saved);
+                draw(g2, kernedLabel("VÉRIFICATION", titleFont, 1.14), LoginMock.X + LoginMock.TITLE_X,
+                    top + LoginMock.TITLE_BASELINE, INK);
+                draw(g2, label("Ton compte est protégé par un code", subFont, 0), LoginMock.X + LoginMock.TITLE_X,
+                    top + LoginMock.SUB_BASELINE, INK_DIM);
+            } else {
+                // the flame, flat: #ff5a2b with a #ffd199 heart
+                AffineTransform saved = iconSpace(g2, left, top + LoginMock.MARK_Y, LoginMock.MARK);
+                g2.setColor(EMBER);
+                g2.fill(Icons.FLAME);
+                g2.setColor(new Color(0xFF, 0xD1, 0x99));
+                g2.fill(Icons.FLAME_HEART);
+                g2.setTransform(saved);
+                draw(g2, kernedLabel("CONNEXION", titleFont, 1.14), LoginMock.X + LoginMock.TITLE_X,
+                    top + LoginMock.TITLE_BASELINE, INK);
+                Label lead = label("Avec ton compte ", subFont, 0);
+                draw(g2, lead, LoginMock.X + LoginMock.TITLE_X, top + LoginMock.SUB_BASELINE, INK_DIM);
+                draw(g2, label(siteName(), subStrongFont, 0), LoginMock.X + LoginMock.TITLE_X + lead.width,
+                    top + LoginMock.SUB_BASELINE, EMBER_BRIGHT);
+            }
+
+            if (!error.isEmpty()) {
+                // [role=alert] { background: rgba(255,80,70,.12); border: 1px solid rgba(255,110,100,.38);
+                //                border-radius: 9px; color: #ffb3aa }
+                Rectangle2D.Double box = snapBox(left, alertY, LoginMock.INNER, LoginMock.ALERT_H, k);
+                g2.setColor(new Color(255, 80, 70, 31));
+                g2.fill(rr(box, 9));
+                border(g2, box, 9, line, new Color(255, 110, 100, 97));
+                strokeIcon(g2, Icons.ALERT_CIRCLE, LoginMock.X + LoginMock.ALERT_ICON_X, alertY + LoginMock.ALERT_ICON_Y,
+                    16, 2.2, alertInk, false);
+                draw(g2, fitted(error, subStrongFont, LoginMock.INNER - 51), LoginMock.X + LoginMock.ALERT_TEXT_X,
+                    alertY + LoginMock.ALERT_BASELINE, alertInk);
+            }
+
+            if (codeStep) {
+                paintCodeStep(g2, k, line, left);
+            } else {
+                paintCredentials(g2, k, line, left);
+            }
+            paintButton(g2, k, line, left);
+        }
+
+        /** "furymc.fr" out of "https://furymc.fr". */
+        private String siteName() {
+            String name = site.siteUrl()
+                .replaceFirst("^[a-zA-Z]+://", "");
+            int slash = name.indexOf('/');
+            return slash < 0 ? name : name.substring(0, slash);
+        }
+
+        /** {@code text}, cut with an ellipsis if it is wider than {@code width} (a message from the site
+         *  could be anything). */
+        private Label fitted(String text, Font font, double width) {
+            Label label = label(text, font, 0);
+            while (label.width > width && text.length() > 1) {
+                text = text.substring(0, text.length() - 1);
+                label = label(text + "…", font, 0);
+            }
+            return label;
+        }
+
+        private void paintLabel(Graphics2D g2, String text, double left, double groupY) {
+            // label { font: 600 11.5px Rajdhani; letter-spacing: .14em; text-transform: uppercase }
+            draw(g2, label(text, labelFont, 1.61), left, groupY + LoginMock.LABEL_BASELINE, INK_DIM);
+        }
+
+        /** .fld { background: rgba(255,255,255,.05); border: 1px solid rgba(255,255,255,.11);
+         *         border-radius: 9px } :focus-within { border-color: rgba(255,148,82,.65);
+         *         box-shadow: 0 0 0 3px rgba(255,90,43,.18) } */
+        private void paintBox(Graphics2D g2, Rectangle2D.Double box, double line, boolean focused, boolean wrong,
+            boolean filled) {
+            if (focused) {
+                g2.setColor(new Color(255, 90, 43, 46));
+                Area ring = new Area(rr(box.x - 3, box.y - 3, box.width + 6, box.height + 6, 12));
+                ring.subtract(new Area(rr(box, 9)));
+                g2.fill(ring);
+            }
+            if (filled) {
+                g2.setColor(new Color(255, 255, 255, 13));
+                g2.fill(rr(box, 9));
+            }
+            Color edge = focused ? new Color(255, 148, 82, 166)
+                : wrong ? new Color(255, 110, 100, 153) : filled ? new Color(255, 255, 255, 28) : null;
+            if (edge != null) {
+                border(g2, box, 9, line, edge);
+            }
+        }
+
+        private void paintCredentials(Graphics2D g2, double k, double line, double left) {
+            paintLabel(g2, "PSEUDO OU E-MAIL", left, nameY);
+            paintBox(g2, snapBox(left, nameY + LoginMock.FIELD_Y, LoginMock.INNER, LoginMock.FIELD_H, k), line,
+                nameField.isFocusOwner(), false, true);
+            paintLabel(g2, "MOT DE PASSE", left, passY);
+            paintBox(g2, snapBox(left, passY + LoginMock.FIELD_Y, LoginMock.INNER, LoginMock.FIELD_H, k), line,
+                passField.isFocusOwner() || eye.isFocusOwner(), !error.isEmpty(), true);
+
+            // the eye: 17px, stroke 2, .72 opaque until hovered
+            double eyeX = LoginMock.X + LoginMock.EYE_X;
+            double eyeY = passY + LoginMock.FIELD_Y + LoginMock.EYE_Y;
+            strokeIcon(g2, Icons.EYE, eyeX, eyeY, LoginMock.EYE, 2, alpha(INK, eye.hovered ? 1 : 0.72), true);
+            ring(g2, eye, eyeX - 6, eyeY - 6, LoginMock.EYE + 12, LoginMock.EYE + 12, 4, line);
+
+            // input[type=checkbox] { 16px; accent-color: #ff5a2b; color-scheme: dark } as Chrome draws it
+            Rectangle2D.Double check = snapBox(left, rowY + 1, LoginMock.CHECK, LoginMock.CHECK, k);
+            if (keep) {
+                g2.setColor(EMBER);
+                g2.fill(rr(check, 2.5));
+                AffineTransform saved = g2.getTransform();
+                g2.translate(check.x, check.y);
+                g2.setColor(new Color(59, 59, 59));
+                g2.fill(Icons.TICK);
+                g2.setTransform(saved);
+            } else {
+                g2.setColor(new Color(59, 59, 59));
+                g2.fill(rr(check, 2.5));
+                border(g2, check, 2.5, line, new Color(133, 133, 133));
+            }
+            ring(g2, keepBox, check.x, check.y, check.width, check.height, 2.5, line);
+            draw(g2, label("Rester connecté", subFont, 0), LoginMock.X + LoginMock.CHECK_TEXT_X,
+                rowY + LoginMock.ROW_BASELINE, INK_DIM);
+
+            // a { color: #bb998b; text-decoration: underline; text-underline-offset: 3px }
+            Label forgotLabel = label("Mot de passe oublié ?", subFont, 0);
+            double forgotX = left + LoginMock.INNER - forgotLabel.width;
+            Color forgotInk = forgot.hovered ? INK : INK_DIM;
+            draw(g2, forgotLabel, forgotX, rowY + LoginMock.ROW_BASELINE, forgotInk);
+            Rectangle2D.Double underline = snapBox(forgotX, rowY + LoginMock.ROW_BASELINE + 3, forgotLabel.width, 1, k);
+            g2.setColor(forgotInk);
+            g2.fill(new Rectangle2D.Double(underline.x, underline.y, underline.width, line));
+            ring(g2, forgot, forgotX, rowY, forgotLabel.width, LoginMock.ROW_H, 2, line);
+
+            // "Pas encore de compte ? Créer un compte": centered, the link in ember (a:hover #ffb98a)
+            Label question = label("Pas encore de compte ? ", subFont, 0);
+            Label link = label("Créer un compte", subStrongFont, 0);
+            double footX = LoginMock.X + (LoginMock.W - question.width - link.width) / 2;
+            draw(g2, question, footX, footY + LoginMock.FOOT_BASELINE, INK_DIM);
+            draw(g2, link, footX + question.width, footY + LoginMock.FOOT_BASELINE,
+                create.hovered ? new Color(0xFF, 0xB9, 0x8A) : EMBER_BRIGHT);
+            ring(g2, create, footX + question.width, footY, link.width, LoginMock.FOOT_H, 2, line);
+        }
+
+        private void paintCodeStep(Graphics2D g2, double k, double line, double left) {
+            paintLabel(g2, "CODE À 6 CHIFFRES DE TON APPLICATION", left, codeY);
+            if (codeField.isFocusOwner()) {
+                paintBox(g2, snapBox(left, codeY + LoginMock.FIELD_Y, LoginMock.INNER, 52, k), line, true, false, false);
+            }
+            String digits = codeField.digits();
+            for (int i = 0; i < 6; i++) {
+                double x = left + 1 + i * LoginMock.CODE_PITCH;
+                paintBox(g2, snapBox(x, codeY + LoginMock.CODE_Y, LoginMock.CODE_W, LoginMock.CODE_H, k), line, false,
+                    false, true);
+                if (i < digits.length()) {
+                    Label digit = label(digits.substring(i, i + 1), digitFont, 0);
+                    draw(g2, digit, x + (LoginMock.CODE_W - digit.width) / 2,
+                        codeY + LoginMock.CODE_Y + LoginMock.CODE_BASELINE, INK);
+                }
+            }
+            // "Revenir aux identifiants": plain text button, .72 opaque until hovered
+            Label backLabel = label("Revenir aux identifiants", subStrongFont, 0);
+            double backX = LoginMock.X + (LoginMock.W - backLabel.width) / 2;
+            draw(g2, backLabel, backX, footY + LoginMock.BACK_BASELINE, alpha(INK, back.hovered ? 1 : 0.72));
+            ring(g2, back, backX - 4, footY, backLabel.width + 8, LoginMock.BACK_H, 3, line);
+        }
+
+        private void paintButton(Graphics2D g2, double k, double line, double left) {
+            double y = buttonY + (submit.pressed && !busy ? 1 : 0);
+            Rectangle2D.Double box = snapBox(left, y, LoginMock.INNER, LoginMock.BUTTON_H, k);
+            double baseline = y + LoginMock.BUTTON_BASELINE;
+            if (busy) {
+                // [role=status] { background: linear-gradient(90deg, #5e150e, #a53c1c 70%, #b3623a);
+                //                 border: 1px solid rgba(255,190,140,.3) } - the spinner turns live
+                g2.setPaint(cssGradient(box, 90, new float[] {0F, 0.7F, 1F},
+                    new Color[] {new Color(0x5E, 0x15, 0x0E), new Color(0xA5, 0x3C, 0x1C), new Color(0xB3, 0x62, 0x3A)}));
+                g2.fill(rr(box, LoginMock.BUTTON_RADIUS));
+                border(g2, box, LoginMock.BUTTON_RADIUS, line, new Color(255, 190, 140, 77));
+                Label text = label("Connexion…", buttonFont, 0.465);
+                double start = left + 1 + (LoginMock.INNER - 2 - 16 - 10 - text.width) / 2;
+                draw(g2, text, start + 26, baseline, Color.WHITE);
+                return;
+            }
+            // button { background: linear-gradient(90deg, #7e180f, #e04a1f 70%, #f07a3a); border: 1px solid
+            //          rgba(255,190,140,.45); border-radius: 10px; box-shadow: 0 12px 26px -10px
+            //          rgba(255,90,43,.6) } .act:hover { filter: brightness(1.14) }
+            double glow = submit.hovered ? 1.14 : 1;
+            mainCard.blit(
+                g2,
+                mainCard.buildShadow(
+                    k,
+                    new Rectangle2D.Double(box.x + 10, box.y + 22, box.width - 20, box.height - 20),
+                    13,
+                    brighter(new Color(255, 90, 43, 153), glow)),
+                1F);
+            g2.setPaint(cssGradient(box, 90, new float[] {0F, 0.7F, 1F},
+                new Color[] {brighter(EMBER_DEEP, glow), brighter(new Color(0xE0, 0x4A, 0x1F), glow),
+                    brighter(new Color(0xF0, 0x7A, 0x3A), glow)}));
+            g2.fill(rr(box, LoginMock.BUTTON_RADIUS));
+            border(g2, box, LoginMock.BUTTON_RADIUS, line, brighter(new Color(255, 190, 140, 115), glow));
+            Label text = label(codeStep ? "Valider" : "Se connecter", buttonFont, 0.465);
+            double start = left + 1 + (LoginMock.INNER - 2 - text.width - 9 - 17) / 2;
+            draw(g2, text, start, baseline, Color.WHITE);
+            strokeIcon(g2, Icons.ARROW_LOGIN, start + text.width + 9, y + 14.5, 17, 2.4, Color.WHITE, true);
+            ring(g2, submit, box.x, box.y, box.width, box.height, LoginMock.BUTTON_RADIUS, line);
+        }
+
+        /** CSS {@code filter: brightness(f)} on one color. */
+        private Color brighter(Color color, double factor) {
+            return new Color(
+                (int) Math.min(255, Math.round(color.getRed() * factor)),
+                (int) Math.min(255, Math.round(color.getGreen() * factor)),
+                (int) Math.min(255, Math.round(color.getBlue() * factor)),
+                color.getAlpha());
+        }
+
+        /** :focus-visible { outline: 2px solid #ff9452; outline-offset: 2px } - around a control the
+         *  keyboard (Tab) has brought the focus to. */
+        private void ring(Graphics2D g2, Hot hot, double x, double y, double w, double h, double radius, double line) {
+            if (!hot.ring()) {
+                return;
+            }
+            double width = Math.max(line, 2);
+            g2.setColor(EMBER_BRIGHT);
+            g2.setStroke(new BasicStroke((float) width));
+            g2.draw(rr(x - 2 - width / 2, y - 2 - width / 2, w + 4 + width, h + 4 + width, radius + 2 + width / 2));
+        }
+
+        /** .spin { 16px; border: 2px solid rgba(255,255,255,.35); border-top-color: #fff; border-radius:
+         *  50%; animation: spin .8s linear infinite } - to the left of "Connexion…". */
+        private void paintSpinner(Graphics2D g2) {
+            Label text = label("Connexion…", buttonFont, 0.465);
+            double x = LoginMock.X + LoginMock.LEFT + 1 + (LoginMock.INNER - 2 - 16 - 10 - text.width) / 2;
+            double y = buttonY + 15;
+            double turn = mainCard.motion ? (System.nanoTime() - spinnerStart) / 0.8e9 % 1 : 0;
+            g2.setStroke(new BasicStroke(2F, BasicStroke.CAP_BUTT, BasicStroke.JOIN_MITER));
+            g2.setColor(new Color(255, 255, 255, 89));
+            g2.draw(new Ellipse2D.Double(x + 1, y + 1, 14, 14));
+            g2.setColor(Color.WHITE);
+            g2.draw(new java.awt.geom.Arc2D.Double(x + 1, y + 1, 14, 14, 135 - 360 * turn, -90, java.awt.geom.Arc2D.OPEN));
+        }
+
+        // ---- the card's children ------------------------------------------------------------------
+
+        /** A place of the card that answers the mouse and, for most, the keyboard: the eye, the tick
+         *  box, the two links, the wide button, "Revenir aux identifiants" - and the window's minimize
+         *  and close glyphs. It draws nothing itself: the overlay paints all of them, from their state. */
+        private final class Hot extends JComponent {
+
+            private final Runnable action;
+            private boolean hovered;
+            private boolean pressed;
+            private boolean byKeyboard;
+
+            Hot(String tooltip, boolean focusable, Runnable action) {
+                this.action = action;
+                setOpaque(false);
+                setFocusable(focusable);
+                setCursor(java.awt.Cursor.getPredefinedCursor(java.awt.Cursor.HAND_CURSOR));
+                if (tooltip != null) {
+                    setToolTipText(tooltip);
+                }
+                addMouseListener(new MouseAdapter() {
+
+                    @Override
+                    public void mouseEntered(MouseEvent e) {
+                        hovered = true;
+                        refresh();
+                    }
+
+                    @Override
+                    public void mouseExited(MouseEvent e) {
+                        hovered = false;
+                        pressed = false;
+                        refresh();
+                    }
+
+                    @Override
+                    public void mousePressed(MouseEvent e) {
+                        pressed = true;
+                        refresh();
+                    }
+
+                    @Override
+                    public void mouseReleased(MouseEvent e) {
+                        boolean fire = pressed && contains(e.getPoint());
+                        pressed = false;
+                        refresh();
+                        if (fire) {
+                            Hot.this.action.run();
+                        }
+                    }
+                });
+                addFocusListener(new FocusAdapter() {
+
+                    @Override
+                    public void focusGained(FocusEvent e) {
+                        FocusEvent.Cause cause = e.getCause();
+                        byKeyboard = cause == FocusEvent.Cause.TRAVERSAL || cause == FocusEvent.Cause.TRAVERSAL_FORWARD
+                            || cause == FocusEvent.Cause.TRAVERSAL_BACKWARD;
+                        refresh();
+                    }
+
+                    @Override
+                    public void focusLost(FocusEvent e) {
+                        byKeyboard = false;
+                        refresh();
+                    }
+                });
+                addKeyListener(new java.awt.event.KeyAdapter() {
+
+                    @Override
+                    public void keyPressed(java.awt.event.KeyEvent e) {
+                        if (e.getKeyCode() == java.awt.event.KeyEvent.VK_ENTER
+                            || e.getKeyCode() == java.awt.event.KeyEvent.VK_SPACE) {
+                            Hot.this.action.run();
+                        }
+                    }
+                });
+            }
+
+            boolean ring() {
+                return byKeyboard && isFocusOwner();
+            }
+        }
+
+        /** The pseudo's text field. Empty, it shows the mockup's placeholder; while it doesn't have the
+         *  keyboard, what is typed in it is painted like every other label of the screen (see
+         *  PseudoField, same idea). */
+        private class LoginField extends JTextField {
+
+            private final String hint;
+
+            LoginField(String hint) {
+                this.hint = hint;
+                dress(this);
+            }
+
+            @Override
+            protected void paintComponent(Graphics g) {
+                paintField(g, this, hint, getText());
+                if (isFocusOwner() && appear >= 1F) {
+                    super.paintComponent(g);
+                }
+            }
+        }
+
+        /** The password's: dots, unless the eye was clicked. */
+        private final class SecretField extends javax.swing.JPasswordField {
+
+            private final String hint;
+
+            SecretField(String hint) {
+                this.hint = hint;
+                dress(this);
+                setEchoChar('•');
+            }
+
+            @Override
+            protected void paintComponent(Graphics g) {
+                char[] typed = getPassword();
+                String shown;
+                if (secretShown) {
+                    shown = new String(typed);
+                } else {
+                    char[] dots = new char[typed.length];
+                    java.util.Arrays.fill(dots, '•');
+                    shown = new String(dots);
+                }
+                java.util.Arrays.fill(typed, '\0');
+                paintField(g, this, hint, shown);
+                if (isFocusOwner() && appear >= 1F) {
+                    super.paintComponent(g);
+                }
+            }
+        }
+
+        /** input { background: none; border: 0; font: 600 15px Rajdhani; color: #f4e8dc } */
+        private void dress(JTextField field) {
+            field.setOpaque(false);
+            field.setBorder(null);
+            field.setForeground(INK);
+            field.setCaretColor(EMBER_BRIGHT);
+            field.setSelectionColor(alpha(EMBER, 0.45));
+            field.setSelectedTextColor(Color.WHITE);
+            field.setFont(Fonts.RAJDHANI_600.deriveFont((float) (15 * mainCard.s)));
+            field.putClientProperty(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
+            field.addFocusListener(new FocusAdapter() {
+
+                @Override
+                public void focusGained(FocusEvent e) {
+                    refresh();
+                }
+
+                @Override
+                public void focusLost(FocusEvent e) {
+                    refresh();
+                }
+            });
+            field.getDocument()
+                .addDocumentListener(new DocumentListener() {
+
+                    @Override
+                    public void insertUpdate(DocumentEvent e) {
+                        typed();
+                    }
+
+                    @Override
+                    public void removeUpdate(DocumentEvent e) {
+                        typed();
+                    }
+
+                    @Override
+                    public void changedUpdate(DocumentEvent e) {
+                        typed();
+                    }
+                });
+        }
+
+        /** Typing takes the red line away - what it said is being dealt with. */
+        private void typed() {
+            if (!filling && !error.isEmpty() && !busy) {
+                SwingUtilities.invokeLater(() -> {
+                    if (!error.isEmpty() && !busy) {
+                        setError("");
+                    }
+                });
+            }
+        }
+
+        private void paintField(Graphics g, JTextField field, String hint, String shown) {
+            boolean empty = shown.isEmpty();
+            if (!empty && field.isFocusOwner() && appear >= 1F) {
+                return;
+            }
+            Graphics2D g2 = mock(g, field);
+            if (appear < 1F) {
+                g2.setComposite(AlphaComposite.SrcOver.derive(appear));
+            }
+            double groupY = field == nameField ? nameY : passY;
+            // input::placeholder { color: #a88a7d }
+            draw(g2, fitted(empty ? hint : shown, fieldFont, field == nameField ? LoginMock.NAME_ROOM : LoginMock.SECRET_ROOM),
+                LoginMock.X + LoginMock.FIELD_TEXT_X, groupY + LoginMock.FIELD_Y + LoginMock.FIELD_BASELINE,
+                empty ? placeholder : INK);
+            g2.dispose();
+        }
+
+        /** The two-factor code: six boxes that fill up as digits are typed (or pasted). The overlay
+         *  paints them; this takes the keys. */
+        private final class CodeField extends JComponent {
+
+            private final StringBuilder typed = new StringBuilder();
+
+            CodeField() {
+                setOpaque(false);
+                setFocusable(true);
+                setCursor(java.awt.Cursor.getPredefinedCursor(java.awt.Cursor.TEXT_CURSOR));
+                addMouseListener(new MouseAdapter() {
+
+                    @Override
+                    public void mousePressed(MouseEvent e) {
+                        requestFocusInWindow();
+                    }
+                });
+                addFocusListener(new FocusAdapter() {
+
+                    @Override
+                    public void focusGained(FocusEvent e) {
+                        refresh();
+                    }
+
+                    @Override
+                    public void focusLost(FocusEvent e) {
+                        refresh();
+                    }
+                });
+                addKeyListener(new java.awt.event.KeyAdapter() {
+
+                    @Override
+                    public void keyTyped(java.awt.event.KeyEvent e) {
+                        if (busy) {
+                            return;
+                        }
+                        char c = e.getKeyChar();
+                        if (c >= '0' && c <= '9') {
+                            add(String.valueOf(c));
+                        }
+                    }
+
+                    @Override
+                    public void keyPressed(java.awt.event.KeyEvent e) {
+                        if (busy) {
+                            return;
+                        }
+                        int key = e.getKeyCode();
+                        if (key == java.awt.event.KeyEvent.VK_BACK_SPACE && typed.length() > 0) {
+                            typed.setLength(typed.length() - 1);
+                            changed();
+                        } else if (key == java.awt.event.KeyEvent.VK_ENTER) {
+                            submit();
+                        } else if (key == java.awt.event.KeyEvent.VK_V && (e.isControlDown() || e.isMetaDown())) {
+                            try {
+                                Object pasted = java.awt.Toolkit.getDefaultToolkit()
+                                    .getSystemClipboard()
+                                    .getData(java.awt.datatransfer.DataFlavor.stringFlavor);
+                                add(String.valueOf(pasted));
+                            } catch (Exception clipboard) {
+                                // Nothing to paste, or not text: nothing happens.
+                            }
+                        }
+                    }
+                });
+            }
+
+            private void add(String text) {
+                for (int i = 0; i < text.length() && typed.length() < 6; i++) {
+                    char c = text.charAt(i);
+                    if (c >= '0' && c <= '9') {
+                        typed.append(c);
+                    }
+                }
+                changed();
+            }
+
+            private void changed() {
+                if (!error.isEmpty()) {
+                    setError("");
+                } else {
+                    refresh();
+                }
+            }
+
+            String digits() {
+                return typed.toString();
+            }
+
+            void clear() {
+                typed.setLength(0);
+            }
+        }
+    }
 
     /** The screens the nav rail switches between. HOME is the mockup's own screen (logo, link pills,
      *  tagline); the three others put a page in that column's place - see MainCard's "pages" section.
@@ -6230,7 +7627,12 @@ public class FuryMcLauncher extends JFrame {
                 // Dev-only escape hatch for iterating on the main card's look without a working
                 // network/being blocked by the update check: java -Dfurymc.skipUpdateCheck=true -jar ...
                 if (Boolean.getBoolean("furymc.skipUpdateCheck")) {
-                    launcher.transitionToMain();
+                    Thread restore = new Thread(() -> {
+                        launcher.restoreSession();
+                        SwingUtilities.invokeLater(launcher::transitionToMain);
+                    }, "furymc-session");
+                    restore.setDaemon(true);
+                    restore.start();
                 } else {
                     launcher.startUpdateSequence();
                 }

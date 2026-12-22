@@ -8,13 +8,16 @@ import java.nio.file.Path;
 import java.util.Properties;
 import java.util.UUID;
 
-/** Local launcher settings (username, install dir) - stored in %APPDATA%/.furymc/launcher.properties.
- *  No real account/authentication: the server runs in offline mode, so a saved username is all that's
- *  needed, matching how the mod's own server is already configured. */
+/** Local launcher settings (install dir, RAM, volume, and the signed-in session) - stored in
+ *  %APPDATA%/.furymc/launcher.properties. The player signs in with their account on the website (see
+ *  {@link SiteAuth}); what is kept here between two launches is that session's access token, never the
+ *  password, and only when "Rester connecté" was left ticked. */
 public class LauncherConfig {
 
     private static final String APP_FOLDER_NAME = ".furymc";
     private static final String PROPERTIES_FILE = "launcher.properties";
+
+    private static final String DEFAULT_SITE_URL = "https://furymc.fr";
 
     private static final int DEFAULT_RAM_MB = 2048;
     public static final int MIN_RAM_MB = 1024;
@@ -81,6 +84,46 @@ public class LauncherConfig {
 
     public void setUsername(String username) {
         properties.setProperty("username", username);
+    }
+
+    /** Where the website is - the address {@link SiteAuth} signs in against. Can be pointed elsewhere
+     *  with a {@code siteUrl=} line in launcher.properties (a test site, a new domain). */
+    public String getSiteUrl() {
+        String url = properties.getProperty("siteUrl", "")
+            .trim();
+        return url.isEmpty() ? DEFAULT_SITE_URL : url;
+    }
+
+    /** The kept session's access token, or "" when nobody stays signed in. */
+    public String getSessionToken() {
+        return properties.getProperty("sessionToken", "");
+    }
+
+    /** The uuid that goes with the kept session (32 hex digits), or "". */
+    public String getSessionUuid() {
+        return properties.getProperty("sessionUuid", "");
+    }
+
+    /** Whether "Rester connecté" was ticked the last time - it comes back the way the player left it. */
+    public boolean getKeepSession() {
+        return !"false".equals(properties.getProperty("keepSession"));
+    }
+
+    public void setKeepSession(boolean keep) {
+        properties.setProperty("keepSession", String.valueOf(keep));
+    }
+
+    /** Remembers the signed-in account for the next launch. */
+    public void setSession(String username, String uuid, String token) {
+        properties.setProperty("username", username);
+        properties.setProperty("sessionUuid", uuid);
+        properties.setProperty("sessionToken", token);
+    }
+
+    /** Forgets the session (the pseudo stays, to pre-fill the sign-in form). */
+    public void clearSession() {
+        properties.remove("sessionToken");
+        properties.remove("sessionUuid");
     }
 
     /** Stable per-install offline UUID - generated once and reused, so the same player always gets the

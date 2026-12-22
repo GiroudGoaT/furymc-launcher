@@ -68,6 +68,49 @@ public class UpdateManager {
         }
     }
 
+    /** Downloads one of the small per-file manifests (mod/base) as plain text, verified against the
+     *  sha256 version.json itself gives for it - same corruption/tamper protection as update.zip's own
+     *  checksum, just applied to the manifest file instead. Returns null if the manifest isn't published
+     *  yet (older/incomplete version.json) so callers can skip the integrity re-check gracefully. */
+    public String fetchFileManifest(String manifestUrl, String expectedSha256) {
+        if (manifestUrl == null || manifestUrl.isBlank()) {
+            return null;
+        }
+        try {
+            HttpRequest request = HttpRequest.newBuilder(URI.create(manifestUrl))
+                .timeout(Duration.ofSeconds(30))
+                .GET()
+                .build();
+            HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+            if (response.statusCode() != 200) {
+                throw new LauncherException("Could not reach the update server (HTTP " + response.statusCode() + ")");
+            }
+            String body = response.body();
+            if (expectedSha256 != null && !expectedSha256.isBlank()) {
+                String actual = sha256Hex(body.getBytes(StandardCharsets.UTF_8));
+                if (!actual.equalsIgnoreCase(expectedSha256)) {
+                    throw new LauncherException("Le manifeste d'intégrité téléchargé est corrompu (somme de contrôle invalide)");
+                }
+            }
+            return body;
+        } catch (IOException | InterruptedException e) {
+            throw new LauncherException("Could not check file integrity - check your internet connection", e);
+        }
+    }
+
+    private static String sha256Hex(byte[] data) {
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            StringBuilder hex = new StringBuilder();
+            for (byte b : digest.digest(data)) {
+                hex.append(String.format("%02x", b));
+            }
+            return hex.toString();
+        } catch (NoSuchAlgorithmException e) {
+            throw new LauncherException("SHA-256 unavailable on this JVM", e);
+        }
+    }
+
     public boolean needsBaseUpdate(Path installDir, VersionManifest remote) {
         return needsUpdate(installDir, BASE_VERSION_FILE_NAME, remote.getBaseVersion());
     }

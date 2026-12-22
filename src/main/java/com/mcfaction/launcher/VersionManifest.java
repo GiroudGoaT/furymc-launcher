@@ -39,9 +39,18 @@ import java.util.regex.Pattern;
  *   "launcherJarSha256": "...",
  *   "launcherNativeZipUrl": "https://github.com/.../releases/download/launcher-v1.1.0/FuryMc-Launcher-native.zip",
  *   "launcherNativeZipSha256": "...",
+ *   "modManifestUrl": "https://github.com/.../releases/download/v1.0.7/mod-manifest.txt",
+ *   "modManifestSha256": "...",
+ *   "baseManifestUrl": "https://github.com/.../releases/download/base-v1/base-manifest.txt",
+ *   "baseManifestSha256": "...",
  *   "serverAddress": "host:25565"
  * }
  * </pre>
+ *
+ * <p>
+ * modManifestUrl/baseManifestUrl point at the per-file hash manifests IntegrityChecker reads (see
+ * tools/assemble-bundle.ps1 and tools/assemble-base-bundle.ps1) - optional like the launcher self-update
+ * fields, so an older manifest missing them just skips the integrity re-check instead of failing.
  */
 public class VersionManifest {
 
@@ -56,11 +65,16 @@ public class VersionManifest {
     private final String launcherJarSha256;
     private final String launcherNativeZipUrl;
     private final String launcherNativeZipSha256;
+    private final String modManifestUrl;
+    private final String modManifestSha256;
+    private final String baseManifestUrl;
+    private final String baseManifestSha256;
     private final String serverAddress;
 
     private VersionManifest(String version, String modUrl, String modSha256, String baseVersion,
         String baseUrl, String baseSha256, String launcherVersion, String launcherJarUrl,
         String launcherJarSha256, String launcherNativeZipUrl, String launcherNativeZipSha256,
+        String modManifestUrl, String modManifestSha256, String baseManifestUrl, String baseManifestSha256,
         String serverAddress) {
         this.version = version;
         this.modUrl = modUrl;
@@ -73,6 +87,10 @@ public class VersionManifest {
         this.launcherJarSha256 = launcherJarSha256;
         this.launcherNativeZipUrl = launcherNativeZipUrl;
         this.launcherNativeZipSha256 = launcherNativeZipSha256;
+        this.modManifestUrl = modManifestUrl;
+        this.modManifestSha256 = modManifestSha256;
+        this.baseManifestUrl = baseManifestUrl;
+        this.baseManifestSha256 = baseManifestSha256;
         this.serverAddress = serverAddress;
     }
 
@@ -88,6 +106,10 @@ public class VersionManifest {
         String launcherJarSha256 = extract(json, "launcherJarSha256");
         String launcherNativeZipUrl = extract(json, "launcherNativeZipUrl");
         String launcherNativeZipSha256 = extract(json, "launcherNativeZipSha256");
+        String modManifestUrl = extract(json, "modManifestUrl");
+        String modManifestSha256 = extract(json, "modManifestSha256");
+        String baseManifestUrl = extract(json, "baseManifestUrl");
+        String baseManifestSha256 = extract(json, "baseManifestSha256");
         String serverAddress = extract(json, "serverAddress");
         if (version == null || modUrl == null || baseVersion == null || baseUrl == null) {
             throw new LauncherException(
@@ -95,7 +117,8 @@ public class VersionManifest {
         }
         return new VersionManifest(version, modUrl, modSha256, baseVersion, baseUrl, baseSha256,
             launcherVersion, launcherJarUrl, launcherJarSha256, launcherNativeZipUrl,
-            launcherNativeZipSha256, serverAddress);
+            launcherNativeZipSha256, modManifestUrl, modManifestSha256, baseManifestUrl,
+            baseManifestSha256, serverAddress);
     }
 
     private static String extract(String json, String field) {
@@ -146,6 +169,22 @@ public class VersionManifest {
 
     public String getLauncherNativeZipSha256() {
         return launcherNativeZipSha256;
+    }
+
+    public String getModManifestUrl() {
+        return modManifestUrl;
+    }
+
+    public String getModManifestSha256() {
+        return modManifestSha256;
+    }
+
+    public String getBaseManifestUrl() {
+        return baseManifestUrl;
+    }
+
+    public String getBaseManifestSha256() {
+        return baseManifestSha256;
     }
 
     public String getServerAddress() {

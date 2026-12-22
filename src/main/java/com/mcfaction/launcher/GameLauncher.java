@@ -44,7 +44,10 @@ public class GameLauncher {
     private static final String MAIN_CLASS = "net.minecraft.client.main.Main";
     private static final String MC_VERSION = "1.7.10";
 
-    public Process launch(Path installDir, String username, String uuid, int ramMb) {
+    /** {@code accessToken}: the signed-in session's token (see {@link SiteAuth}). The game keeps it as
+     *  its session token and shows it to the server on joining, which is how the server knows this
+     *  player really is signed in to that account on the website. */
+    public Process launch(Path installDir, String username, String uuid, int ramMb, String accessToken) {
         Path javaExe = installDir.resolve("jre8/bin/java.exe");
         Path librariesDir = installDir.resolve("libraries");
         Path librariesManifest = installDir.resolve("libraries.txt");
@@ -81,7 +84,7 @@ public class GameLauncher {
         command.add("--assetIndex");
         command.add(MC_VERSION);
         command.add("--accessToken");
-        command.add("0");
+        command.add(accessToken == null || accessToken.isEmpty() ? "0" : accessToken);
         command.add("--userProperties");
         command.add("{}");
 
