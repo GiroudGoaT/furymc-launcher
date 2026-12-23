@@ -1,7 +1,7 @@
 {
-  "version": "1.3.139",
-  "modUrl": "https://github.com/GiroudGoaT/furymc-launcher/releases/download/v1.3.139/update.zip",
-  "modSha256": "1867dbd4ae0b78d4e2f395f01c760825418cae983ee63b5ac8905f1df449efdb",
+  "version": "1.3.140",
+  "modUrl": "https://github.com/GiroudGoaT/furymc-launcher/releases/download/v1.3.140/update.zip",
+  "modSha256": "8fdf3151d86a1aa51e6f2fdd5aa5242719f1f43492e937c11eee938776ea3091",
   "baseVersion": "5",
   "baseUrl": "https://github.com/GiroudGoaT/furymc-launcher/releases/download/base-v5/base.zip",
   "baseSha256": "0766a7c1fa874ac3f273ec61859112591a6d4944727a2016f655d0ba397abd3f",
@@ -10,8 +10,8 @@
   "launcherJarSha256": "2ca97f1d05f74737b13ad980bdcf311868551fad344775043e5de980ff6428d6",
   "launcherNativeZipUrl": "https://github.com/GiroudGoaT/furymc-launcher/releases/download/launcher-v1.4.21/FuryMc-Launcher-native.zip",
   "launcherNativeZipSha256": "1c2dfc25107fb1399fb369b14081e38899683c57d4cbf530d7d20d171186304a",
-  "modManifestUrl": "https://github.com/GiroudGoaT/furymc-launcher/releases/download/v1.3.139/mod-manifest.txt",
-  "modManifestSha256": "f89c17804e860f1ba44104a0ac44ea54fa6e6a4fb64965e67e5c81ab179045e8",
+  "modManifestUrl": "https://github.com/GiroudGoaT/furymc-launcher/releases/download/v1.3.140/mod-manifest.txt",
+  "modManifestSha256": "eda1982e95a90603f2eaa44319653f46ee254db2791341533d24fbd69004e2ac",
   "baseManifestUrl": "https://github.com/GiroudGoaT/furymc-launcher/releases/download/base-v5/base-manifest.txt",
   "baseManifestSha256": "39a0c2edf4c5f34c839bc4602a9c0244ce6d3e8b1ce4da85b6c9bdabac1b26b4",
   "serverAddress": "170.39.218.70:25565"
