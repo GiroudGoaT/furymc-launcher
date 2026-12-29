@@ -48,7 +48,7 @@ public final class Stub {
     // bundle; it's written out as the cached app's version marker so the normal update check below
     // treats the seeded copy as current unless the manifest has since moved past it.
     private static final String EMBEDDED_BUNDLE_RESOURCE = "/native-app-bundle.zip";
-    private static final String EMBEDDED_BUNDLE_VERSION = "1.4.5";
+    private static final String EMBEDDED_BUNDLE_VERSION = "1.4.21";
 
     public static void main(String[] args) {
         try {
